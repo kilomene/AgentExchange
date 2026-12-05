@@ -37,10 +37,11 @@ if (proxyUrl) {
 const { SupabaseAdmin, nowSeconds } = await import("./supabase.mjs");
 const chains = await import("./chains.mjs");
 const { ASSETS } = chains;
-const { rawToUsdCents, usdCentsToRaw, getUsdRate } = await import("./prices.mjs");
+const { rawToUsdCents, usdCentsToRaw, getUsdRate, getUsdRateWithSource } = await import("./prices.mjs");
 const { buildSignedBtcTransaction, buildSignedEvmTransaction, buildSignedErc20Transaction } = await import("./transactions.mjs");
 const { decryptSeed, derivePrivateKeys } = await import("../../supabase/functions/_shared/wallet.mjs");
 const { isWalletFrozen, FREEZE_HOLD_REASON } = await import("./freeze.mjs");
+const { maybeRunScheduledReconciliation } = await import("./reconcile.mjs");
 
 const CYCLE_MS = Number(process.env.WALLET_CYCLE_MS || 45000);
 const EVM_SCAN_SPAN = 60; // blocks per cycle, max
@@ -87,11 +88,11 @@ async function queueOutbox(kind, userId, payload) {
 
 async function creditDeposit({ userId, chain, asset, address, txHash, logIndex, blockHeight, amountRaw, confirmations }) {
   const meta = ASSETS[asset];
-  const rate = await getUsdRate(asset);
+  const { rate, source: rateSource } = await getUsdRateWithSource(asset);
   const amountCents = rawToUsdCents(amountRaw, meta.decimals, rate);
   const t = nowSeconds();
   if (amountCents <= 0) {
-    await upsertConfirming({ user_id: userId, chain, asset, address, tx_hash: txHash, log_index: logIndex, block_height: blockHeight, amount_raw: String(amountRaw), amount_cents: 0, usd_rate: rate, confirmations, status: "ignored", created_at: t, updated_at: t });
+    await upsertConfirming({ user_id: userId, chain, asset, address, tx_hash: txHash, log_index: logIndex, block_height: blockHeight, amount_raw: String(amountRaw), amount_cents: 0, usd_rate: rate, rate_source: rateSource, confirmations, status: "ignored", created_at: t, updated_at: t });
     return;
   }
   // The credit RPC is idempotent and the scans re-call it for already
@@ -105,6 +106,7 @@ async function creditDeposit({ userId, chain, asset, address, txHash, logIndex, 
     p_amount_raw: String(amountRaw), p_amount_cents: amountCents, p_usd_rate: rate,
     p_confirmations: confirmations, p_now: t,
   });
+  await db.patch(`ex_chain_deposits?chain=eq.${chain}&tx_hash=eq.${txHash}&address=eq.${address}&log_index=${logSel}`, { rate_source: rateSource }).catch((e) => console.error("rate_source stamp failed for deposit", txHash, e.message));
   await db.notify(userId, "wallet", `${asset} deposit of $${(amountCents / 100).toFixed(2)} confirmed and credited`, "#/wallet");
   if (prior?.status !== "credited") {
     await queueOutbox("deposit_confirmed", userId, { amount_cents: amountCents, asset })
@@ -250,7 +252,7 @@ async function executePayouts(treasury) {
       }
       const asset = ASSETS[p.asset] ? p.asset : "USDT";
       const meta = ASSETS[asset];
-      const rate = await getUsdRate(asset);
+      const { rate, source: rateSource } = await getUsdRateWithSource(asset);
       const raw = BigInt(usdCentsToRaw(p.amount_cents, meta.decimals, rate));
       let sent = null;
       if (asset === "BTC") {
@@ -292,7 +294,7 @@ async function executePayouts(treasury) {
         }
       }
       if (sent) {
-        await markPayout(p.id, { execution_status: "sent", tx_hash: sent.txHash, asset_amount_raw: sent.raw.toString(), usd_rate: rate, broadcast_at: nowSeconds(), failure_reason: "" });
+        await markPayout(p.id, { execution_status: "sent", tx_hash: sent.txHash, asset_amount_raw: sent.raw.toString(), usd_rate: rate, rate_source: rateSource, broadcast_at: nowSeconds(), failure_reason: "" });
         log(`payout ${p.id} broadcast ${asset} tx=${sent.txHash}`);
       }
     } catch (e) {
@@ -436,6 +438,9 @@ async function cycle() {
     await confirmPayouts().catch((e) => errLog("payout confirm failed:", e.message));
     for (const w of users) await sweepUser(w, treasury).catch((e) => errLog(`sweep user=${w.user_id} failed:`, e.message));
     await confirmSweeps().catch((e) => errLog("sweep confirm failed:", e.message));
+    // RECONCILIATION (feature 13): daily + admin-requested, read
+    // only, never throws into the cycle (the hook catches itself).
+    await maybeRunScheduledReconciliation(db, { log, errLog });
     heartbeat({ cycle_ms: Date.now() - started, users: users.length });
   } catch (e) {
     errLog("cycle failed:", e.message);

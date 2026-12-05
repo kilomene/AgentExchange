@@ -33,6 +33,28 @@ lines = [
     'MAIL_STATE_DIR=/home/hatch/.exchange-mail',
     'NODE_EXTRA_CA_CERTS=/run/hatch/egress-tls/ca-bundle.pem',
 ]
+# Sender pool (owner order 2026-10-26): from|authUser|passFile entries.
+# Aliases ride their owner's auth + pass file. Pool members are included
+# only when their pass file exists, so a partial setup still installs.
+_pool = []
+# ZeptoMail PRIMARY (owner order 2026-10-26): sends AS no-reply@ from
+# ZeptoMail's transactional infrastructure; the Zoho pool below is the
+# automatic fallback. Included only when its credential files exist.
+if os.path.exists('.zeptomail-smtp-pass') and os.path.exists('.zeptomail-smtp-user'):
+    _zepto_user = open('.zeptomail-smtp-user').read().strip()
+    if _zepto_user:
+        _pool.append('no-reply@novamail.store|' + _zepto_user + '|' + os.path.join(os.getcwd(), '.zeptomail-smtp-pass') + '|smtp.zeptomail.com|providerall primary')
+_pool += [
+    'no-reply@novamail.store|no-reply@novamail.store|' + os.path.join(os.getcwd(), '.smtp-pass'),
+    'hello@novamail.store|no-reply@novamail.store|' + os.path.join(os.getcwd(), '.smtp-pass'),
+]
+if os.path.exists('.smtp-pass-support'):
+    _pool.append('support@novamail.store|support@novamail.store|' + os.path.join(os.getcwd(), '.smtp-pass-support'))
+    _pool.append('notify@novamail.store|support@novamail.store|' + os.path.join(os.getcwd(), '.smtp-pass-support'))
+if os.path.exists('.smtp-pass-admin'):
+    _pool.append('admin@novamail.store|admin@novamail.store|' + os.path.join(os.getcwd(), '.smtp-pass-admin'))
+    _pool.append('updates@novamail.store|admin@novamail.store|' + os.path.join(os.getcwd(), '.smtp-pass-admin'))
+lines.append('MAIL_SENDERS=' + ','.join(_pool))
 for k in ('http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'no_proxy', 'NO_PROXY'):
     if os.environ.get(k):
         lines.append(f'{k}={os.environ[k]}')

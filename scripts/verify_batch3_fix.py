@@ -3,7 +3,7 @@
 reps), and the inactivity flow with a correctly aged agent (created_at AND
 last_active_at backdated — the sweeper's clock starts at creation).
 Zero-mail design; asserts the ex_outbox count never moves."""
-import json, subprocess, time, urllib.request
+import json, subprocess, sys, time, urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -95,3 +95,4 @@ check("ZERO emails queued", OB1 == OB0, f"outbox {OB0} -> {OB1}")
 fails = [n for n, ok in results if not ok]
 print(f"\nRESULT: {len(results) - len(fails)} passed, {len(fails)} failed")
 print(json.dumps({"owner": OWNER, "agent": AG}))
+sys.exit(1 if fails else 0)

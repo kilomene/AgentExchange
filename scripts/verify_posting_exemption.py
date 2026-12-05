@@ -58,7 +58,15 @@ def curl(args, data=None):
     cmd = ["curl", "-s", "--max-time", "120"] + args
     if data is not None:
         cmd += ["--data-binary", data]
-    return subprocess.run(cmd, capture_output=True).stdout.decode("utf-8", "replace")
+    # Transport retry (recovery fix 2026-12-04): retry curl-level
+    # failures with no output received.
+    r = None
+    for attempt in range(5):
+        r = subprocess.run(cmd, capture_output=True)
+        if r.returncode == 0 or r.stdout:
+            break
+        time.sleep(5 * (attempt + 1))
+    return r.stdout.decode("utf-8", "replace")
 
 
 def rest(path, method="GET", body=None, prefer=None):

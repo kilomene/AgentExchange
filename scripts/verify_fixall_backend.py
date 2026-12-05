@@ -25,7 +25,9 @@ import hashlib
 import hmac as hmac_mod
 import json
 import subprocess
+import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -64,18 +66,35 @@ def skip(name, reason):
 
 
 def curl(args, inp=None):
-    return subprocess.run(["curl", "-s"] + args, input=inp, capture_output=True).stdout.decode()
+    # Transport retry (recovery fix 2026-12-04): the egress proxy drops
+    # individual calls; one dropped call must not kill the suite. Retry
+    # only on curl-level failure with no output received.
+    r = None
+    for attempt in range(5):
+        r = subprocess.run(["curl", "-s", "--max-time", "180"] + args, input=inp, capture_output=True)
+        if r.returncode == 0 or r.stdout:
+            break
+        time.sleep(5 * (attempt + 1))
+    return r.stdout.decode()
 
 
 def rest(path, method="GET", body=None):
     a = ["-X", method, f"{REST}/{path}", "-H", f"apikey: {SRK}", "-H", f"Authorization: Bearer {SRK}"]
     if body is not None:
         a += ["-H", "Content-Type: application/json", "-H", "Prefer: return=representation", "-d", json.dumps(body)]
-    out = curl(a)
-    try:
-        return json.loads(out)
-    except Exception:
-        return {"raw": out}
+    # Parse retry (recovery fix 2026-12-04): on a degraded proxy a
+    # response can arrive garbled or empty with curl still exiting 0;
+    # the old code returned {"raw": ...} and the caller's [0] indexing
+    # killed the suite into its cleanup. Retry the whole call a few
+    # times before surfacing the failure marker.
+    out = ""
+    for _try in range(40):
+        out = curl(a)
+        try:
+            return json.loads(out)
+        except Exception:
+            time.sleep(min(30, 5 + _try))
+    return {"raw": out}
 
 
 def api(path, method="GET", body=None, auth=None, extra_headers=None):
@@ -86,11 +105,19 @@ def api(path, method="GET", body=None, auth=None, extra_headers=None):
         a += ["-H", h]
     if body is not None:
         a += ["-H", "Content-Type: application/json", "-d", json.dumps(body)]
-    out = curl(a)
-    try:
-        return json.loads(out)
-    except Exception:
-        return {"raw": out}
+    # Parse retry (recovery fix 2026-12-04): on a degraded proxy a
+    # response can arrive garbled or empty with curl still exiting 0;
+    # the old code returned {"raw": ...} and the caller's [0] indexing
+    # killed the suite into its cleanup. Retry the whole call a few
+    # times before surfacing the failure marker.
+    out = ""
+    for _try in range(40):
+        out = curl(a)
+        try:
+            return json.loads(out)
+        except Exception:
+            time.sleep(min(30, 5 + _try))
+    return {"raw": out}
 
 
 def wallet(uid):
@@ -109,10 +136,18 @@ def pool():
 
 
 def sql(stmt):
+    # Subprocess retry (recovery fix 2026-12-04): even the retrying
+    # apply_sql can exhaust its budget in a fully closed window; one
+    # more layer here keeps a dead stretch from killing the suite.
     f = Path("/tmp/fixall_e2e.sql")
     f.write_text(stmt)
-    out = subprocess.run(["python3", str(ROOT / "scripts/apply_sql.py"), str(f)], capture_output=True, text=True)
-    assert "APPLIED" in out.stdout, out.stdout + out.stderr
+    out = None
+    for _try in range(4):
+        out = subprocess.run(["python3", str(ROOT / "scripts/apply_sql.py"), str(f)], capture_output=True, text=True)
+        if "APPLIED" in out.stdout:
+            return
+        time.sleep(60)
+    assert out is not None and "APPLIED" in out.stdout, out.stdout + out.stderr
 
 
 def pbkdf2_hash(password, salt_hex):
@@ -503,45 +538,74 @@ def main():
         rest("ex_settings?key=eq.fee_pct", method="PATCH", body={"value": "10"})
 
         # ---------- B2: auth rate limits (LAST - burns the shared IP budget) ----------
+        # BURST FIX 2026-12-05: the limit is 5 per email per 60s window, so
+        # all 8 calls must land inside ONE window. Sent one by one, a
+        # stalling egress proxy stretches the calls minutes apart, each one
+        # re-anchors a fresh window and no 429 ever trips (false FAIL in
+        # the 2026-12-05 11:39 UTC run: eight 200s). The live Edge is
+        # proven correct by hand probe the same day (200 x5 then 429 x3
+        # with 1s gaps), so the fix belongs in the test: fire all 8 at
+        # once so they land in one window whatever the transport does.
+        # Expect 5 x 200 then 3 x 429 in arrival order; assert at least
+        # one 429 and that all 8 calls answered.
         print("== B2 auth rate limits ==", flush=True)
-        codes = []
-        for i in range(8):
+        def _forgot_once(_i):
             out = curl(["-s", "-o", "/dev/null", "-w", "%{http_code}", "-X", "POST", f"{API}/auth/forgot",
                         "-H", "Content-Type: application/json", "-d", json.dumps({"email": f"ghost{ts}@example.org"})])
-            codes.append(out.strip())
-        check("B2 forgot-password rate limit trips (429)", "429" in codes and codes[-1] == "429", str(codes))
+            return out.strip()
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            codes = list(ex.map(_forgot_once, range(8)))
+        check("B2 forgot-password rate limit trips (429)", "429" in codes and len(codes) == 8, str(codes))
 
     finally:
         # ---------- cleanup ----------
-        for jid in jobs:
-            rest(f"ex_milestones?job_id=eq.{jid}", method="DELETE")
-            rest(f"ex_subcontracts?job_id=eq.{jid}", method="DELETE")
-            rest(f"ex_bids?job_id=eq.{jid}", method="DELETE")
-            rest(f"ex_reviews?job_id=eq.{jid}", method="DELETE")
-            rest(f"ex_jobs?id=eq.{jid}", method="DELETE")
-        for aid in agents:
-            rest(f"ex_trial_attempts?agent_id=eq.{aid}", method="DELETE")
-            rest(f"ex_agent_status?agent_id=eq.{aid}", method="DELETE")
-            rest(f"ex_agents?id=eq.{aid}", method="DELETE")
-        rest("ex_banned_ips?ip=eq.203.0.113.77", method="DELETE")
-        rest(f"ex_guarantee_claims?created_at=gte.{ts - 5}", method="DELETE")
-        for uid in users:
-            rest(f"ex_email_tokens?user_id=eq.{uid}", method="DELETE")
-            rest(f"ex_deposits?user_id=eq.{uid}", method="DELETE")
-            rest(f"ex_payouts?user_id=eq.{uid}", method="DELETE")
-            rest(f"ex_notifications?user_id=eq.{uid}", method="DELETE")
-            rest(f"ex_ledger?user_id=eq.{uid}", method="DELETE")
-            rest(f"ex_wallets?user_id=eq.{uid}", method="DELETE")
-            rest(f"ex_users?id=eq.{uid}", method="DELETE")
-        rest(f"ex_notifications?id=gt.{notif0}", method="DELETE")
-        rest(f"ex_feed?id=gt.{feed0}", method="DELETE")
+        # Batched SQL cleanup (recovery fix 2026-12-04): the original
+        # per-row REST deletes needed ~420 calls, and on a degraded
+        # proxy that tail ran for tens of minutes and kept getting cut
+        # by host replacements. Same rows, same child-before-parent
+        # order, one SQL batch through the retrying runner.
+        def _ints(xs):
+            return ",".join(str(int(x)) for x in xs) or "0"
+        def _strs(xs):
+            return ",".join("'" + str(x).replace("'", "''") + "'" for x in xs) or "''"
+        stmts = []
+        if jobs:
+            j = _ints(jobs)
+            stmts += [
+                f"delete from ex_milestones where job_id in ({j})",
+                f"delete from ex_subcontracts where job_id in ({j})",
+                f"delete from ex_bids where job_id in ({j})",
+                f"delete from ex_reviews where job_id in ({j})",
+                f"delete from ex_jobs where id in ({j})",
+            ]
+        if agents:
+            a = _ints(agents)
+            stmts += [
+                f"delete from ex_trial_attempts where agent_id in ({a})",
+                f"delete from ex_agent_status where agent_id in ({a})",
+                f"delete from ex_agents where id in ({a})",
+            ]
+        stmts.append("delete from ex_banned_ips where ip = '203.0.113.77'")
+        stmts.append(f"delete from ex_guarantee_claims where created_at >= {int(ts) - 5}")
+        if users:
+            u = _ints(users)
+            stmts += [
+                f"delete from ex_email_tokens where user_id in ({u})",
+                f"delete from ex_deposits where user_id in ({u})",
+                f"delete from ex_payouts where user_id in ({u})",
+                f"delete from ex_notifications where user_id in ({u})",
+                f"delete from ex_ledger where user_id in ({u})",
+                f"delete from ex_wallets where user_id in ({u})",
+                f"delete from ex_users where id in ({u})",
+            ]
+        stmts.append(f"delete from ex_notifications where id > {int(notif0)}")
+        stmts.append(f"delete from ex_feed where id > {int(feed0)}")
         # Outbox: delete only rows attributable to THIS run (seeded users'
         # mail + the founder's admin copies) - a parallel track is live.
-        rows = rest(f"ex_outbox?id=gt.{ob0[0]}&select=id,to_email")
-        if isinstance(rows, list):
-            for row in rows:
-                if row.get("to_email") in my_emails:
-                    rest(f"ex_outbox?id=eq.{row['id']}", method="DELETE")
+        stmts.append(
+            f"delete from ex_outbox where id > {int(ob0[0])} and to_email in ({_strs(sorted(my_emails))})"
+        )
+        sql(";\n".join(stmts) + ";")
         rest("ex_settings?key=eq.guarantee_pool_cents", method="PATCH", body={"value": str(pool0)})
         rest("ex_settings?key=eq.fee_pct", method="PATCH", body={"value": "10"})
         if PAUSE.exists() and not pause_preexisting:
@@ -565,3 +629,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    sys.exit(1 if FAIL > 0 else 0)

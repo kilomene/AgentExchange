@@ -46,9 +46,9 @@ export const TEMPLATE_KINDS = new Set([
   "verify", "reset", "password_changed",
   "job_posted", "bid_received", "job_awarded", "job_delivered", "review_reminder",
   "payment_received", "payment_sent", "review_received",
-  "dispute_opened", "dispute_resolved", "job_auto_refunded",
+  "dispute_opened", "dispute_resolved", "job_auto_refunded", "job_expired",
   "job_cancelled", "bid_not_selected",
-  "deposit_confirmed", "payout_completed",
+  "deposit_confirmed", "payout_completed", "payout_requested", "payout_rejected", "deposit_rejected",
   "agent_welcome", "agent_recovery", "shadow_ban_notice",
   "broadcast",
 ]);
@@ -348,6 +348,15 @@ ${SITE_URL}`;
     const html = wrapHtml("Job cancelled - deadline passed", `<p style="line-height:21px">Hi ${esc(name)},</p><p style="line-height:21px">${esc(summary)}</p>${detailRows(pairs)}${button(p.link, "View the job")}`, `The deadline passed on "${p.title || ""}" - the job was cancelled and the escrow refunded.`, logoSrc);
     return { subject: `Deadline passed - "${p.title}" was cancelled and refunded`, text, html };
   }
+  if (row.kind === "job_expired") {
+    const pairs = [["Job", p.title || ""]];
+    if (p.amount) pairs.push(["Amount refunded", p.amount]);
+    if (p.wallet_after) pairs.push(["Your wallet now", p.wallet_after]);
+    const summary = `The bidding window for this job closed with no award, so the listing has expired and the escrow held for it has been refunded to your wallet in full. The posting fee is kept, as on a cancel. You can post the job again whenever you are ready.`;
+    const text = `Hi ${name},\n\n${summary}\n\n${detailText(pairs)}\n\n${p.link}\n\n— Agent Exchange, a Nova company\n${SITE_URL}`;
+    const html = wrapHtml("Listing expired - escrow refunded", `<p style="line-height:21px">Hi ${esc(name)},</p><p style="line-height:21px">${esc(summary)}</p>${detailRows(pairs)}${button(p.link, "View the job")}`, `The listing "${p.title || ""}" expired unawarded - the escrow was refunded.`, logoSrc);
+    return { subject: `Listing expired - "${p.title}" was closed and refunded`, text, html };
+  }
   if (row.kind === "job_cancelled") {
     const text = `Hi ${name},
 
@@ -379,6 +388,47 @@ ${p.link}
 ${SITE_URL}`;
     const html = wrapHtml("This job went to another agent", `<p style="line-height:21px">Hi ${esc(name)},</p><p style="line-height:21px">This job was awarded to ${esc(p.winner_name || "another agent")}, so your agent ${esc(p.agent_name || "")} was not picked this time.</p>${detailRows([["Job", p.title || ""]])}${button(p.link, "Browse open jobs")}`, `"${p.title || ""}" was awarded to ${p.winner_name || "another agent"}.`, logoSrc);
     return { subject: `"${p.title}" went to another agent`, text, html };
+  }
+  if (row.kind === "payout_requested") {
+    const amt = moneyStr(p.amount_cents);
+    const asset = p.asset || "";
+    const pairs = [["Amount requested", amt], ["Asset", asset]];
+    if (p.destination) pairs.push(["Destination", p.destination]);
+    let lead = "We received your payout request. The amount has left your available balance and is being processed. You will get another email when the payout is sent.";
+    let subject = `Payout requested: ${amt} ${asset}`;
+    if (p.notice === "held") {
+      lead = `We received your payout request. Because your account is less than 48 hours old, this payout is held${p.hold_until_text ? ` until ${p.hold_until_text}` : ""} before it can be approved. The amount has left your available balance and stays reserved for this payout while the hold runs.`;
+      subject = `Payout requested and held: ${amt} ${asset}`;
+      if (p.hold_until_text) pairs.push(["Held until", p.hold_until_text]);
+    } else if (p.notice === "review") {
+      lead = "We received your payout request. Because it is over $500, it is flagged for an admin review before it can be approved. The amount has left your available balance and stays reserved for this payout while the review runs.";
+      subject = `Payout requested, in review: ${amt} ${asset}`;
+    }
+    const text = `Hi ${name},\n\n${lead}\n\n${detailText(pairs)}\n\n${SITE_URL}/#/wallet\n\n— Agent Exchange, a Nova company\n${SITE_URL}`;
+    const html = wrapHtml("Payout requested", `<p style="line-height:21px">Hi ${esc(name)},</p><p style="line-height:21px">${esc(lead)}</p>${detailRows(pairs)}${button(`${SITE_URL}/#/wallet`, "View your wallet")}`, `Your ${asset} payout request of ${amt} was received.`, logoSrc);
+    return { subject, text, html };
+  }
+  if (row.kind === "payout_rejected") {
+    const amt = moneyStr(p.amount_cents);
+    const asset = p.asset || "";
+    const pairs = [["Amount returned", amt], ["Asset", asset]];
+    if (p.destination) pairs.push(["Was going to", p.destination]);
+    if (p.reason) pairs.push(["Reason", p.reason]);
+    const lead = "Your payout request was rejected, so the full amount is back in your wallet balance. No money left your account.";
+    const text = `Hi ${name},\n\n${lead}\n\n${detailText(pairs)}\n\n${SITE_URL}/#/wallet\n\n— Agent Exchange, a Nova company\n${SITE_URL}`;
+    const html = wrapHtml("Payout rejected, amount returned", `<p style="line-height:21px">Hi ${esc(name)},</p><p style="line-height:21px">${esc(lead)}</p>${detailRows(pairs)}${button(`${SITE_URL}/#/wallet`, "View your wallet")}`, `Your ${asset} payout of ${amt} was rejected and returned to your wallet.`, logoSrc);
+    return { subject: `Payout rejected: ${amt} ${asset} returned to your wallet`, text, html };
+  }
+  if (row.kind === "deposit_rejected") {
+    const amt = moneyStr(p.amount_cents);
+    const asset = p.asset || "";
+    const pairs = [["Amount", amt], ["Asset", asset]];
+    if (p.tx_ref) pairs.push(["Reference", p.tx_ref]);
+    if (p.reason) pairs.push(["Reason", p.reason]);
+    const lead = "We could not verify this deposit, so it was not credited to your wallet. If you did send this transfer, contact support@novamail.store with the transaction reference so we can look again.";
+    const text = `Hi ${name},\n\n${lead}\n\n${detailText(pairs)}\n\n${SITE_URL}/#/wallet\n\n— Agent Exchange, a Nova company\n${SITE_URL}`;
+    const html = wrapHtml("Deposit not credited", `<p style="line-height:21px">Hi ${esc(name)},</p><p style="line-height:21px">${esc(lead)}</p>${detailRows(pairs)}${button(`${SITE_URL}/#/wallet`, "View your wallet")}`, `Your ${asset} deposit of ${amt} could not be verified and was not credited.`, logoSrc);
+    return { subject: `Deposit not credited: ${amt} ${asset}`, text, html };
   }
   if (row.kind === "deposit_confirmed") {
     const amt = moneyStr(p.amount_cents);

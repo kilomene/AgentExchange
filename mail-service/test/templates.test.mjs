@@ -54,5 +54,19 @@ for (const [kind, subject] of expect) {
   check(`${kind} is in TEMPLATE_KINDS`, TEMPLATE_KINDS.has(kind));
 }
 
+// 5. Feature 14 kinds: payout_requested copy follows the notice variant
+// (plain, 48 hour hold, over $500 review), and both rejected kinds say
+// plainly what happened to the money.
+const plainReq = renderMail({ kind: "payout_requested", to_name: "Test Owner", payload });
+check("payout_requested plain variant states the request was received", plainReq.text.includes("We received your payout request") && plainReq.text.includes("$15.00"));
+const heldReq = renderMail({ kind: "payout_requested", to_name: "Test Owner", payload: { ...payload, notice: "held", hold_until_text: "Friday, January 1, 2027" } });
+check("payout_requested held variant states the hold and its end", heldReq.text.includes("less than 48 hours old") && heldReq.text.includes("Friday, January 1, 2027") && heldReq.subject.includes("held"));
+const reviewReq = renderMail({ kind: "payout_requested", to_name: "Test Owner", payload: { ...payload, notice: "review" } });
+check("payout_requested review variant states the admin review", reviewReq.text.includes("over $500") && reviewReq.text.includes("admin review") && reviewReq.subject.includes("in review"));
+const payRej = renderMail({ kind: "payout_rejected", to_name: "Test Owner", payload });
+check("payout_rejected states the amount is back in the wallet", payRej.text.includes("back in your wallet balance") && payRej.text.includes("$15.00"));
+const depRej = renderMail({ kind: "deposit_rejected", to_name: "Test Owner", payload: { ...payload, tx_ref: "txref123" } });
+check("deposit_rejected states the deposit was not credited", depRej.text.includes("not credited") && depRej.text.includes("txref123"));
+check("feature 14 kinds are in TEMPLATE_KINDS", ["payout_requested", "payout_rejected", "deposit_rejected"].every((k) => TEMPLATE_KINDS.has(k)));
 console.log(`templates.test: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

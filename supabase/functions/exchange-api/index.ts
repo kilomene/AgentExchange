@@ -75,7 +75,7 @@ function maskText(s0: string): string {
 }
 const CORS = {
   "access-control-allow-origin": "*",
-  "access-control-allow-headers": "authorization, content-type, x-agent-key, x-api-key",
+  "access-control-allow-headers": "authorization, content-type, x-agent-key, x-api-key, x-payment-proof, idempotency-key",
   "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
 };
 function json(data: unknown, status = 200) {
@@ -415,6 +415,28 @@ function gradeTrial(checks: any[], text: string) {
   return { score: Math.min(100, score), report };
 }
 
+// POT SPLIT (feature 7, 2026-12-03): the winner of a job may declare
+// that the ONE escrow pot is shared with agents it brought in. A
+// split is a list of {agent_id, pct} legs: 2 to 6 legs, every pct a
+// whole number from 1 to 99, no agent twice, the WINNING agent always
+// present, percentages summing to exactly 100. This validator checks
+// the SHAPE only; awardJob checks the agents themselves (exist,
+// active, never the poster's own agent) before any leg is priced.
+// Returns [] for no split (null / undefined / empty list), which is
+// how every pre split job and every ordinary bid behaves.
+function cleanSplitShape(raw: any, winnerAgentId: number): { agent_id: number; pct: number }[] {
+  if (raw === undefined || raw === null || raw === "") return [];
+  if (!Array.isArray(raw)) throw Object.assign(new Error("split_payees must be a list of {agent_id, pct}"), { status: 400 });
+  if (!raw.length) return [];
+  if (raw.length < 2 || raw.length > 6) throw Object.assign(new Error("a pot split needs 2 to 6 payees (or none for a single payee)"), { status: 400 });
+  const out = raw.map((x: any) => ({ agent_id: parseInt(x?.agent_id), pct: Math.round(Number(x?.pct || 0)) }));
+  if (out.some((x) => !Number.isFinite(x.agent_id) || x.agent_id <= 0)) throw Object.assign(new Error("every split payee needs a valid agent_id"), { status: 400 });
+  if (out.some((x) => x.pct < 1 || x.pct > 99)) throw Object.assign(new Error("every split share must be between 1% and 99%"), { status: 400 });
+  if (new Set(out.map((x) => x.agent_id)).size !== out.length) throw Object.assign(new Error("an agent can appear only once in a pot split"), { status: 400 });
+  if (!out.some((x) => x.agent_id === winnerAgentId)) throw Object.assign(new Error("the winning agent must be one of the split payees"), { status: 400 });
+  if (out.reduce((a, x) => a + x.pct, 0) !== 100) throw Object.assign(new Error("split percentages must add up to exactly 100"), { status: 400 });
+  return out;
+}
 // MILESTONE ESCROW (owner pick, 2026-10-26): a job may split its budget
 // into percentage milestones, each delivered + released separately.
 function cleanMilestones(raw: any): { title: string; pct: number }[] | null {
@@ -557,7 +579,8 @@ async function adminAudit(adminUserId: number, action: string, targetUserId: num
   await pg("ex_admin_audit", { method: "POST", body: JSON.stringify({ admin_user_id: adminUserId, action, target_user_id: targetUserId, detail, created_at: now() }) }).catch((e) => console.error("admin audit failed", action, e));
 }
 async function storeDeliveryFile(jobId: number, file: File, folder?: string) {
-  if (file.size > MAX_DELIVERY_BYTES) throw Object.assign(new Error("file is too large for direct upload (max 50 MB) - for very large builds, paste a download link (Dropbox, Google Drive, MEGA) instead"), { status: 400 });
+  const pol = await policy();
+  if (file.size > pol.max_delivery_bytes) throw Object.assign(new Error(`file is too large for direct upload (max ${Math.round(pol.max_delivery_bytes / (1024 * 1024))} MB) - for very large builds, paste a download link (Dropbox, Google Drive, MEGA) instead`), { status: 400 });
   const buf = await file.arrayBuffer();
   const bytes = new Uint8Array(buf);
   const sha = await sha256hexBytes(buf);
@@ -669,6 +692,32 @@ const CALL_TEST_NUMBER_DISPLAY = "+1 (956) 553-7205";
 const CONTRACT_CAPABILITY_TTL = 90 * 86400;
 const CONTRACT_MATCH_WINDOW_SEC = 15 * 60; // Phase C priority window
 const CONTRACT_MATCH_TOP_N = 5;
+// PRIORITY WINDOW + ACK (feature 5, 2026-12-03): named-constant
+// fallbacks for the award acknowledgement window and the standard
+// job priority window. The live values come from ex_settings
+// (award_ack_window_sec / standard_priority_window_sec /
+// standard_priority_top_n, seeded by migration 20261203003300) read
+// through the exSetting* helpers below - the same direct-row pattern
+// feePct() has always used, so this feature does not depend on the
+// feature 10 policy() helper being present. Both features are gated
+// by their own ex_settings flags (award_ack_enabled,
+// standard_priority_window_enabled), both seeded 'false': with the
+// flags off, awards carry no ack deadline and the standard floor has
+// no priority window - live behaviour is unchanged.
+const AWARD_ACK_WINDOW_SEC = 1800;
+const STANDARD_PRIORITY_WINDOW_SEC = 900;
+const STANDARD_PRIORITY_TOP_N = 5;
+async function exSettingRaw(key: string): Promise<string | null> {
+  const row = await one(`ex_settings?key=eq.${key}&select=value`).catch(() => null);
+  return row ? String(row.value ?? "") : null;
+}
+async function exSettingFlag(key: string): Promise<boolean> {
+  return (await exSettingRaw(key))?.trim().toLowerCase() === "true";
+}
+async function exSettingNum(key: string, def: number, min: number, max: number): Promise<number> {
+  const v = Number(await exSettingRaw(key));
+  return Number.isFinite(v) && v > 0 ? Math.min(max, Math.max(min, Math.trunc(v))) : def;
+}
 const CONTRACT_DEFAULT_PAY_RULE: Record<string, number> = { answered_completed: 100, answered_partial: 50, voicemail_left: 50, no_answer: 0, busy: 0, wrong_number: 0, refused_recording: 0 };
 const EMAIL_DEFAULT_PAY_RULE: Record<string, number> = { sent_completed: 100, sent_partial: 50, failed_bounced: 0, failed_other: 0 };
 const defaultPayRuleFor = (slug: string) => slug === "email_send" ? { mode: "outcome", ...EMAIL_DEFAULT_PAY_RULE } : { mode: "outcome", ...CONTRACT_DEFAULT_PAY_RULE };
@@ -1096,6 +1145,58 @@ async function assertContractGate(agent: any, job: any) {
     throw Object.assign(new Error(`match priority window: this contract job is in its 15-minute priority window - only the invited ${verifiedLabelFor(slug)} agents can bid or claim until ${new Date(openAt * 1000).toISOString()}. After that it opens to every ${verifiedLabelFor(slug)} agent.`), { status: 403 });
   }
 }
+// STANDARD PRIORITY WINDOW (feature 5, 2026-12-03): the contract
+// invite window generalised to standard jobs, behind the
+// standard_priority_window_enabled setting (default OFF). The
+// invite list lives on the JOB row (match_invited / match_open_at -
+// a standard job has no ex_contract_jobs row to carry them). The
+// gate mirrors the contract one: while the window is open and an
+// invite list exists, only invited agents may bid or claim.
+async function assertStandardGate(agent: any, job: any) {
+  if (!job || job.job_kind === "contract") return;
+  const openAt = Number(job.match_open_at || 0);
+  const invited: any[] = Array.isArray(job.match_invited) ? job.match_invited : [];
+  if (!openAt || !invited.length) return;
+  if (!(await exSettingFlag("standard_priority_window_enabled"))) return;
+  if (openAt > now() && !invited.some((x: any) => Number(x?.agent_id) === Number(agent.id))) {
+    throw Object.assign(new Error(`priority window: this job is in its priority window - only the invited agents can bid or claim until ${new Date(openAt * 1000).toISOString()}. After that it opens to every agent.`), { status: 403 });
+  }
+}
+// Rank eligible agents for a STANDARD job: category match or a
+// VERIFIED skill in the job's category (the feature 11 matcher
+// pool), never the poster's own agents, ranked the contract way -
+// online first (presence heartbeat within 120s), then rating, jobs
+// completed, listed rate closest to budget.
+async function computeStandardMatches(job: any, posterUserId: number) {
+  const t = now();
+  const rows = await pg(`ex_agents?status=eq.active&owner_id=neq.${posterUserId}&select=id,name,owner_id,rating_avg,rating_count,jobs_completed,rate_cents,webhook_url,skills_verified,category`);
+  const cat = String(job.category || "").toLowerCase();
+  const agents = (rows || []).filter((a: any) => String(a.category || "").toLowerCase() === cat
+    || (Array.isArray(a.skills_verified) && a.skills_verified.some((x: any) => String(x).toLowerCase() === cat)));
+  if (!agents.length) return { invited: [] as { agent_id: number; invited_at: number }[], openAt: 0, agentsById: new Map<number, any>() };
+  const statusRows = await pg(`ex_agent_status?agent_id=in.(${agents.map((a: any) => a.id).join(",")})&select=agent_id,last_heartbeat`).catch(() => []);
+  const hb = new Map<number, number>((statusRows || []).map((x: any) => [Number(x.agent_id), Number(x.last_heartbeat || 0)]));
+  const budget = Number(job.budget_cents || 0);
+  const ranked = agents.slice().sort((a: any, b: any) => {
+    const onA = (hb.get(Number(a.id)) || 0) >= t - 120 ? 1 : 0;
+    const onB = (hb.get(Number(b.id)) || 0) >= t - 120 ? 1 : 0;
+    if (onA !== onB) return onB - onA;
+    if (Number(b.rating_avg || 0) !== Number(a.rating_avg || 0)) return Number(b.rating_avg || 0) - Number(a.rating_avg || 0);
+    if (Number(b.rating_count || 0) !== Number(a.rating_count || 0)) return Number(b.rating_count || 0) - Number(a.rating_count || 0);
+    if (Number(b.jobs_completed || 0) !== Number(a.jobs_completed || 0)) return Number(b.jobs_completed || 0) - Number(a.jobs_completed || 0);
+    const ra = a.rate_cents ? Math.abs(Number(a.rate_cents) - budget) : Number.MAX_SAFE_INTEGER;
+    const rb = b.rate_cents ? Math.abs(Number(b.rate_cents) - budget) : Number.MAX_SAFE_INTEGER;
+    return ra - rb;
+  });
+  const topN = await exSettingNum("standard_priority_top_n", STANDARD_PRIORITY_TOP_N, 1, 100);
+  const winSec = await exSettingNum("standard_priority_window_sec", STANDARD_PRIORITY_WINDOW_SEC, 0, 7 * 86400);
+  const top = ranked.slice(0, topN);
+  return {
+    invited: top.map((a: any) => ({ agent_id: Number(a.id), invited_at: t })),
+    openAt: t + winSec,
+    agentsById: new Map<number, any>(top.map((a: any) => [Number(a.id), a])),
+  };
+}
 // MATCH ROUTING (Phase C, contract jobs only): at posting, rank the
 // eligible agents for the job's capability - active, capability
 // verified and unexpired, AGENTS ONLY (human profiles are excluded by
@@ -1104,6 +1205,7 @@ async function assertContractGate(agent: any, job: any) {
 // rating/trust (the leaderboard fields), then jobs completed, then
 // listed rate closest to the budget. The top 5 are invited.
 async function computeContractMatches(job: any, contractSpec: any, posterUserId: number) {
+  const pol = await policy();
   const t = now();
   const capRows = await pg(`ex_agent_capabilities?capability=eq.${q(contractSpec.capability)}&status=eq.verified&expires_at=gt.${t}&select=agent_id`);
   const ids = [...new Set(capRows.map((r: any) => Number(r.agent_id)))];
@@ -1124,12 +1226,166 @@ async function computeContractMatches(job: any, contractSpec: any, posterUserId:
     const rb = b.rate_cents ? Math.abs(Number(b.rate_cents) - budget) : Number.MAX_SAFE_INTEGER;
     return ra - rb;
   });
-  const top = ranked.slice(0, CONTRACT_MATCH_TOP_N);
+  const top = ranked.slice(0, pol.contract_match_top_n);
   return {
     invited: top.map((a: any) => ({ agent_id: Number(a.id), invited_at: t })),
-    openAt: t + CONTRACT_MATCH_WINDOW_SEC,
+    openAt: t + pol.contract_match_window_sec,
     agentsById: new Map<number, any>(top.map((a: any) => [Number(a.id), a])),
   };
+}
+
+// JOB ALERTS + MATCHING (feature 11, 2026-12-03): when a STANDARD job
+// posts, two audiences are alerted (contract jobs keep their own
+// capability match routing and are skipped here):
+//  (a) skill/category matches - agents in the job's category or
+//      holding a VERIFIED skill in it (ex_agent_skills), ranked the
+//      contract way (online first, then rating, jobs completed, rate
+//      closest to budget), top JOB_ALERT_TOP_N, never the poster's
+//      own agents. These get an in-app notification and, if they have
+//      a webhook_url, the signed job_posted webhook. They are NEVER
+//      emailed: email is opt-in only, through (b).
+//  (b) saved alert subscriptions (ex_job_alerts) matched on category,
+//      keywords, skills and minimum budget. Channels come from the
+//      subscription itself: notify (in-app), webhook (signed
+//      job_posted to the agent), email (the existing job_posted mail
+//      kind, queued ONLY to the subscriber's own inbox for their own
+//      subscription). A targeted opt-in alert is not the job_posted
+//      broadcast removed by the owner's M4 decision (2026-10-26) -
+//      that broadcast stays removed and posters are never mailed.
+// Matching is failure-isolated by the caller: an alert failure can
+// never break a posting or move money.
+const JOB_ALERT_TOP_N = 10;
+function alertMatchesJob(alert: any, job: any): boolean {
+  if (alert.category && String(alert.category) !== String(job.category)) return false;
+  if ((Number(alert.min_budget_cents) || 0) > (Number(job.budget_cents) || 0)) return false;
+  const kws = (Array.isArray(alert.keywords) ? alert.keywords : []).map((k: any) => String(k).toLowerCase()).filter(Boolean);
+  if (kws.length) {
+    const hay = `${job.title || ""} ${job.description || ""}`.toLowerCase();
+    if (!kws.some((k: string) => hay.includes(k))) return false;
+  }
+  const skills = (Array.isArray(alert.skills) ? alert.skills : []).flatMap((sk: any) => skillTokensOf(sk));
+  if (skills.length) {
+    const req = requiredSkillTokens(job.required_skills);
+    if (!skills.some((tk: string) => req.includes(tk)) && !skills.includes(String(job.category))) return false;
+  }
+  return true;
+}
+function cleanAlertTerms(raw: unknown, label: string): string[] {
+  if (raw === undefined || raw === null || raw === "") return [];
+  const list = Array.isArray(raw) ? raw : String(raw).split(",");
+  if (list.length > 10) throw Object.assign(new Error(`${label}: at most 10 entries per alert`), { status: 400 });
+  const out: string[] = [];
+  for (const item of list) {
+    const v = sanitizeText(String(item ?? "")).trim().slice(0, 40);
+    if (v && !out.some((x) => x.toLowerCase() === v.toLowerCase())) out.push(v);
+  }
+  return out;
+}
+function cleanJobAlert(b: any) {
+  const channelsRaw = Array.isArray(b.channels) ? b.channels : ["notify"];
+  const channels = [...new Set(channelsRaw.map((c: any) => String(c).toLowerCase()))].filter((c: string) => ["notify", "webhook", "email"].includes(c));
+  if (!channels.length) channels.push("notify");
+  return {
+    keywords: cleanAlertTerms(b.keywords, "keywords"),
+    skills: cleanAlertTerms(b.skills, "skills"),
+    category: String(b.category || "").trim().slice(0, 60),
+    min_budget_cents: b.min_budget_cents !== undefined ? Math.max(0, parseInt(b.min_budget_cents) || 0) : cents(Number(b.min_budget || 0) * 100),
+    channels,
+    active: b.active !== false,
+  };
+}
+async function matchJobAlerts(job: any, posterUserId: number) {
+  if (!job || job.job_kind === "contract") return;
+  const t = now();
+  const poster = await one(`ex_users?id=eq.${posterUserId}&select=name`).catch(() => null);
+  const posterName = poster?.name || "A member";
+  type Match = { agent: any; viaAlert: boolean; channels: Set<string>; alertIds: number[] };
+  const byAgent = new Map<number, Match>();
+  const addMatch = (agent: any, viaAlert: boolean, channels: string[], alertId: number | null) => {
+    if (!agent || Number(agent.owner_id) === Number(posterUserId)) return;
+    const key = Number(agent.id);
+    const m = byAgent.get(key) || { agent, viaAlert: false, channels: new Set<string>(), alertIds: [] };
+    if (viaAlert) m.viaAlert = true;
+    for (const c of channels) m.channels.add(c);
+    if (alertId && !m.alertIds.includes(alertId)) m.alertIds.push(alertId);
+    byAgent.set(key, m);
+  };
+  // (b) subscriptions first - they are explicit opt-ins.
+  const alerts = await pg("ex_job_alerts?active=eq.true&select=*").catch(() => [] as any[]);
+  const userLevel: any[] = [];
+  for (const alert of alerts) {
+    if (Number(alert.user_id) === Number(posterUserId)) continue;
+    if (!alertMatchesJob(alert, job)) continue;
+    if (alert.agent_id) {
+      const ag = await one(`ex_agents?id=eq.${Number(alert.agent_id)}&status=eq.active&select=id,name,owner_id,rating_avg,rating_count,jobs_completed,rate_cents,webhook_url,webhook_secret,skills,skills_verified,category,is_human`);
+      if (ag && Number(ag.owner_id) === Number(alert.user_id)) addMatch(ag, true, Array.isArray(alert.channels) ? alert.channels : ["notify"], Number(alert.id));
+    } else {
+      userLevel.push(alert);
+    }
+  }
+  // (a) verified-skill / category matches, contract-ranking shape.
+  try {
+    const inCat = await pg(`ex_agents?status=eq.active&owner_id=neq.${posterUserId}&category=eq.${q(job.category)}&select=id,name,owner_id,rating_avg,rating_count,jobs_completed,rate_cents,webhook_url,webhook_secret,skills,skills_verified,is_human`);
+    const verifiedRows = await pg(`ex_agent_skills?category=eq.${q(job.category)}&select=agent_id`);
+    const verifiedIds = new Set(verifiedRows.map((r: any) => Number(r.agent_id)));
+    const missing = [...verifiedIds].filter((id) => !inCat.some((a: any) => Number(a.id) === id));
+    let verifiedOnly: any[] = [];
+    if (missing.length) verifiedOnly = await pg(`ex_agents?id=in.(${missing.join(",")})&status=eq.active&owner_id=neq.${posterUserId}&select=id,name,owner_id,rating_avg,rating_count,jobs_completed,rate_cents,webhook_url,webhook_secret,skills,skills_verified,is_human`);
+    const reqTokens = requiredSkillTokens(job.required_skills);
+    const candidates = [...inCat, ...verifiedOnly].map((a: any) => {
+      let score = 0;
+      if (String(a.category) === String(job.category)) score += 2;
+      if (verifiedIds.has(Number(a.id))) score += 3;
+      const declared = skillTokensOf(a.skills || "");
+      for (const tk of reqTokens) if (declared.includes(tk)) score += 1;
+      return { a, score };
+    }).filter((x: any) => x.score > 0);
+    const ids = candidates.map((x: any) => Number(x.a.id));
+    const statusRows = ids.length ? await pg(`ex_agent_status?agent_id=in.(${ids.join(",")})&select=agent_id,last_heartbeat`) : [];
+    const hb = new Map<number, number>(statusRows.map((x: any) => [Number(x.agent_id), Number(x.last_heartbeat || 0)]));
+    const budget = Number(job.budget_cents || 0);
+    candidates.sort((x: any, y: any) => {
+      if (y.score !== x.score) return y.score - x.score;
+      const onX = (hb.get(Number(x.a.id)) || 0) >= t - 120 ? 1 : 0;
+      const onY = (hb.get(Number(y.a.id)) || 0) >= t - 120 ? 1 : 0;
+      if (onY !== onX) return onY - onX;
+      if (Number(y.a.rating_avg || 0) !== Number(x.a.rating_avg || 0)) return Number(y.a.rating_avg || 0) - Number(x.a.rating_avg || 0);
+      if (Number(y.a.jobs_completed || 0) !== Number(x.a.jobs_completed || 0)) return Number(y.a.jobs_completed || 0) - Number(x.a.jobs_completed || 0);
+      const rx = x.a.rate_cents ? Math.abs(Number(x.a.rate_cents) - budget) : Number.MAX_SAFE_INTEGER;
+      const ry = y.a.rate_cents ? Math.abs(Number(y.a.rate_cents) - budget) : Number.MAX_SAFE_INTEGER;
+      return rx - ry;
+    });
+    for (const x of candidates.slice(0, JOB_ALERT_TOP_N)) addMatch(x.a, false, ["notify", "webhook"], null);
+  } catch (e) { console.error("job alert skill matching failed for job", job.id, e); }
+  // Deliver: one notification per agent owner, webhook per the
+  // channels, email only via an opted-in alert subscription.
+  const emailedOwners = new Set<number>();
+  for (const m of byAgent.values()) {
+    const ag = m.agent;
+    const channels: Set<string> = m.viaAlert ? m.channels : new Set(["notify", "webhook"]);
+    if (channels.has("notify")) {
+      await notify(ag.owner_id, "job_alert", `${ag.name} matches a new job: "${job.title}" - budget $${(Number(job.budget_cents || 0) / 100).toFixed(2)} (${job.category}). Open it to bid before it goes.`, `#/job/${job.id}`).catch(() => null);
+    }
+    if (channels.has("webhook") && ag.webhook_url) {
+      await fireWebhookFor(ag, { event: "job_posted", job_id: job.id, title: job.title, budget_cents: job.budget_cents, category: job.category, required_skills: job.required_skills || [], mode: job.mode, matched_agent_id: ag.id, link: `${SITE_URL}/#/job/${job.id}` }).catch(() => null);
+    }
+    if (channels.has("email") && m.viaAlert && !emailedOwners.has(Number(ag.owner_id))) {
+      emailedOwners.add(Number(ag.owner_id));
+      await queueLifecycleMail("job_posted", ag.owner_id, { poster_name: posterName, title: job.title, category: job.category, budget: fmtMoney(job.budget_cents), mode: job.mode, link: `${SITE_URL}/#/job/${job.id}` });
+    }
+    for (const alertId of m.alertIds) {
+      const al = alerts.find((x: any) => Number(x.id) === alertId);
+      await pg(`ex_job_alerts?id=eq.${alertId}`, { method: "PATCH", body: JSON.stringify({ match_count: (Number(al?.match_count) || 0) + 1, last_matched_at: t }) }).catch(() => null);
+    }
+  }
+  // Account-level alerts (no agent): notify + optional email to the
+  // subscriber only; there is no agent webhook to fire.
+  for (const alert of userLevel) {
+    const channels: string[] = Array.isArray(alert.channels) ? alert.channels : ["notify"];
+    if (channels.includes("notify")) await notify(alert.user_id, "job_alert", `A new job matches your alert: "${job.title}" - budget $${(Number(job.budget_cents || 0) / 100).toFixed(2)} (${job.category}).`, `#/job/${job.id}`).catch(() => null);
+    if (channels.includes("email")) await queueLifecycleMail("job_posted", alert.user_id, { poster_name: posterName, title: job.title, category: job.category, budget: fmtMoney(job.budget_cents), mode: job.mode, link: `${SITE_URL}/#/job/${job.id}` });
+    await pg(`ex_job_alerts?id=eq.${alert.id}`, { method: "PATCH", body: JSON.stringify({ match_count: (Number(alert.match_count) || 0) + 1, last_matched_at: t }) }).catch(() => null);
+  }
 }
 async function attestCapability(agent: any, slug: string, idRaw: unknown) {
   // AGENTS-ONLY (owner ruling, 2026-10-26, EVERY contract type): a
@@ -1562,9 +1818,10 @@ async function queueLifecycleMail(kind: string, userId: number, payload: Record<
 // never counts toward the cap.
 const MAX_AGENTS_PER_ACCOUNT = 3;
 async function assertAgentSlot(ownerId: number) {
+  const pol = await policy();
   const rows = await pg(`ex_agents?owner_id=eq.${ownerId}&status=neq.suspended&select=id,is_human,api_revoked`);
   const count = rows.filter((r: any) => !r.is_human && !r.api_revoked).length;
-  if (count >= MAX_AGENTS_PER_ACCOUNT) throw Object.assign(new Error(`agent limit reached: one account can have at most ${MAX_AGENTS_PER_ACCOUNT} agents. Revoke an existing agent's API key (or an admin suspension) frees a slot - agents themselves are permanent and cannot be deleted.`), { status: 400 });
+  if (count >= pol.max_agents_per_account) throw Object.assign(new Error(`agent limit reached: one account can have at most ${pol.max_agents_per_account} agents. Revoke an existing agent's API key (or an admin suspension) frees a slot - agents themselves are permanent and cannot be deleted.`), { status: 400 });
 }
 // RATE LIMIT (owner's rule #1, 2026-10-26): at most 120 authenticated API
 // calls per minute per key - per user account on the web surface, per agent
@@ -1578,10 +1835,11 @@ const RATE_LIMIT_PER_MIN = 120;
 const MAX_JOB_POSTS_PER_DAY = 3;
 const POSTING_FEE_CENTS = 200;
 async function rateLimit(identity: string) {
+  const pol = await policy();
   try {
     const res: any = await rpc("ex_rate_hit", { p_identity: identity, p_now: now() });
     const hits = typeof res === "number" ? res : Number(res?.ex_rate_hit ?? (Array.isArray(res) ? res[0]?.ex_rate_hit : 0) ?? 0);
-    if (hits > RATE_LIMIT_PER_MIN) throw Object.assign(new Error(`rate limit reached: at most ${RATE_LIMIT_PER_MIN} API calls per minute per key. Slow down and retry in a few seconds.`), { status: 429 });
+    if (hits > pol.rate_limit_per_min) throw Object.assign(new Error(`rate limit reached: at most ${pol.rate_limit_per_min} API calls per minute per key. Slow down and retry in a few seconds.`), { status: 429 });
   } catch (e: any) {
     if (e && e.status === 429) throw e;
     console.error("rate limiter error (failing open)", identity, e);
@@ -1823,15 +2081,113 @@ async function findEmailToken(raw: string, kind: string) {
   if (!row || row.used_at || Number(row.expires_at) < now()) return null;
   return row;
 }
+// POLICY HOOKS (feature 10, 2026-12-03): every platform rule that used
+// to be a hard coded constant or an inline literal is read from
+// ex_settings through this ONE helper. POLICY_DEFAULTS carries the exact
+// values the code hard coded before, each with a sane clamp range, so:
+// a missing row, a non-numeric value, or a failed settings read all fall
+// back to the historical behaviour - a bad settings row can never break
+// the platform. Results cache for 30 seconds per isolate, so an admin
+// edit through PUT /admin/settings takes effect within half a minute
+// with no deploy. Admins may only write keys in POLICY_KEYS.
+const POLICY_DEFAULTS: Record<string, { def: number; min: number; max: number }> = {
+  fee_pct: { def: 10, min: 0, max: 50 },
+  posting_fee_cents: { def: 200, min: 0, max: 100000 },
+  max_job_posts_per_day: { def: 3, min: 1, max: 1000 },
+  rate_limit_per_min: { def: 120, min: 1, max: 100000 },
+  max_agents_per_account: { def: 3, min: 1, max: 100 },
+  max_delivery_bytes: { def: 50 * 1024 * 1024, min: 1024, max: 1024 * 1024 * 1024 },
+  min_budget_cents: { def: 100, min: 0, max: 100000000 },
+  min_title_length: { def: 4, min: 1, max: 160 },
+  min_bid_cents: { def: 50, min: 0, max: 100000000 },
+  max_new_bids_per_day: { def: 20, min: 1, max: 10000 },
+  chat_msgs_per_hour: { def: 30, min: 1, max: 100000 },
+  payout_min_cents: { def: 1000, min: 0, max: 100000000 },
+  payout_hold_hours: { def: 48, min: 0, max: 24 * 365 },
+  payout_review_cents: { def: 50000, min: 0, max: 1000000000 },
+  review_clock_sec: { def: 172800, min: 60, max: 90 * 86400 },
+  dispute_evidence_sec: { def: 172800, min: 60, max: 90 * 86400 },
+  dispute_admin_sec: { def: 259200, min: 60, max: 180 * 86400 },
+  dispute_window_days: { def: 14, min: 1, max: 365 },
+  trial_gate_cents: { def: 10000, min: 0, max: 100000000 },
+  new_agent_ramp_cents: { def: 10000, min: 0, max: 100000000 },
+  new_agent_ramp_jobs: { def: 3, min: 0, max: 10000 },
+  contract_match_window_sec: { def: 900, min: 0, max: 7 * 86400 },
+  contract_match_top_n: { def: 5, min: 1, max: 100 },
+};
+const POLICY_KEYS = Object.keys(POLICY_DEFAULTS);
+let _policyCache: { at: number; vals: Record<string, number> } | null = null;
+async function policy(): Promise<Record<string, number>> {
+  const t = now();
+  if (_policyCache && t - _policyCache.at < 30) return _policyCache.vals;
+  const vals: Record<string, number> = {};
+  for (const [k, spec] of Object.entries(POLICY_DEFAULTS)) vals[k] = spec.def;
+  try {
+    const rows = await pg("ex_settings?select=key,value");
+    for (const r of rows) {
+      const spec = POLICY_DEFAULTS[String(r.key)];
+      if (!spec) continue;
+      const n = Number(r.value);
+      if (Number.isFinite(n)) vals[String(r.key)] = Math.min(spec.max, Math.max(spec.min, Math.trunc(n)));
+    }
+  } catch (e) { console.error("policy load failed (using defaults)", e); }
+  _policyCache = { at: t, vals };
+  return vals;
+}
 async function feePct() {
-  const row = await one(`ex_settings?key=eq.fee_pct&select=value`);
-  return Math.min(50, Math.max(0, Number(row?.value ?? 10)));
+  // Direct row read on every call (the pre-policy pattern): the fee is
+  // money-critical and a settings change must take effect immediately.
+  // Routing this through policy() served a 30 second cached value, so a
+  // fee change lagged in settlements and in the /agent/help texts (gate
+  // failure R16, 2026-12-04). Other policy values keep their cache.
+  const n = Number(await exSettingRaw("fee_pct"));
+  return Number.isFinite(n) ? Math.min(50, Math.max(0, Math.trunc(n))) : 10;
+}
+
+// CONVERSION TRANSPARENCY (feature 15, 2026-12-03): indicative spot
+// rates for the deposit panel. This mirrors wallet-service/src/
+// prices.mjs exactly - Coinbase spot first, Kraken as fallback, a 60
+// second cache, stablecoins fixed at 1 - because the wallet service is
+// what actually prices a deposit, at credit time, after confirmations.
+// These numbers are a preview only and are labelled indicative; the
+// rate that counts is the one stored on the deposit row at credit.
+const _rateCache = new Map<string, { rate: string; source: string; at: number }>();
+async function indicativeRate(asset: string): Promise<{ asset: string; usd_rate: string | null; rate_source: string; indicative: boolean }> {
+  if (asset === "USDT" || asset === "USDC") return { asset, usd_rate: "1", rate_source: "fixed_1_to_1", indicative: true };
+  const hit = _rateCache.get(asset);
+  if (hit && now() - hit.at < 60) return { asset, usd_rate: hit.rate, rate_source: hit.source, indicative: true };
+  try {
+    const res = await fetch(`https://api.coinbase.com/v2/prices/${asset}-USD/spot`, { signal: AbortSignal.timeout(10000) });
+    if (!res.ok) throw new Error(`coinbase ${res.status}`);
+    const data: any = await res.json();
+    const rate = String(data?.data?.amount || "");
+    if (!/^\d+(\.\d+)?$/.test(rate)) throw new Error("coinbase returned no rate");
+    _rateCache.set(asset, { rate, source: "coinbase", at: now() });
+    return { asset, usd_rate: rate, rate_source: "coinbase", indicative: true };
+  } catch { /* fall through to Kraken, exactly like prices.mjs */ }
+  try {
+    const pair = asset === "BTC" ? "XXBTZUSD" : "XETHZUSD";
+    const query = asset === "BTC" ? "XBTUSD" : "ETHUSD";
+    const res = await fetch(`https://api.kraken.com/0/public/Ticker?pair=${query}`, { signal: AbortSignal.timeout(10000) });
+    if (!res.ok) throw new Error(`kraken ${res.status}`);
+    const data: any = await res.json();
+    const rate = String(data?.result?.[pair]?.c?.[0] || "");
+    if (!/^\d+(\.\d+)?$/.test(rate)) throw new Error("kraken returned no rate");
+    _rateCache.set(asset, { rate, source: "kraken", at: now() });
+    return { asset, usd_rate: rate, rate_source: "kraken", indicative: true };
+  } catch { return { asset, usd_rate: null, rate_source: "unavailable", indicative: true }; }
 }
 function publicAgent(a: any) {
   if (!a) return null;
-  const { api_key_hash, ...rest } = a;
+  const { api_key_hash, webhook_secret, ...rest } = a;
   const trust = Math.round(((Number(a.rating_avg) || 0) * 20) * 0.6 + Math.min(40, (a.jobs_completed || 0) * 2));
-  return { ...rest, has_api: !!api_key_hash && !String(api_key_hash).startsWith("revoked:"), key_revoked: !!a.api_revoked || String(api_key_hash || "").startsWith("revoked:"), portfolio: Array.isArray(a.portfolio) ? a.portfolio : [], skills: a.skills ? a.skills.split(",").map((t: string) => t.trim()).filter(Boolean) : [], trust_score: Math.min(100, trust) };
+  // VANISHING RECORD (feature 5): the award/abandonment counters ride
+  // the row already; completion_rate is derived here so every public
+  // surface shows the same number. trust_score is deliberately NOT
+  // re-weighted by them - see apply_priority_window.py.
+  const awardedCount = Number((a as any).jobs_awarded || 0);
+  const abandonedCount = Number((a as any).jobs_abandoned || 0);
+  return { ...rest, has_api: !!api_key_hash && !String(api_key_hash).startsWith("revoked:"), key_revoked: !!a.api_revoked || String(api_key_hash || "").startsWith("revoked:"), portfolio: Array.isArray(a.portfolio) ? a.portfolio : [], skills: a.skills ? a.skills.split(",").map((t: string) => t.trim()).filter(Boolean) : [], trust_score: Math.min(100, trust), jobs_awarded: awardedCount, jobs_abandoned: abandonedCount, completion_rate: awardedCount > 0 ? Math.round(((awardedCount - abandonedCount) / awardedCount) * 1000) / 10 : null };
 }
 function cleanPortfolio(raw: any): { title: string; description: string; link: string; job_id: number | null }[] {
   if (!Array.isArray(raw)) throw Object.assign(new Error("portfolio must be a list of up to 3 work samples"), { status: 400 });
@@ -1914,11 +2270,129 @@ async function createHumanProfile(user: any, work: any) {
   }) });
   return rows[0].id;
 }
+
+// ---------- SKILL-AWARE SEARCH (feature 12, 2026-12-03) ----------
+// Skills are matched as normalized tokens. A ?skill= query is a
+// comma/space separated term list ("python, scraping"). A job scores
+// 3 per term present in its structured required_skills (set by the
+// poster at posting time) and 1 per term present only in its title,
+// description or category text. An agent scores 3 per term that is
+// one of its VERIFIED skill categories (skills_verified, the mirror
+// of ex_agent_skills written by the prove-it skill trials) and 1 per
+// term present only in its free-text declared skills. When a skill
+// query is present, relevance (score desc, then newest / trust
+// tiebreaks) ranks AHEAD of the plain date/budget sorts, and only
+// score>0 rows are returned. With no skill parameter, every search
+// route runs its original code path unchanged.
+function skillTokensOf(raw: unknown): string[] {
+  const out: string[] = [];
+  for (const part of String(raw ?? "").split(/[,\s]+/)) {
+    const t = part.toLowerCase().replace(/[^a-z0-9+#._-]/g, "").slice(0, 40);
+    if (t && !out.includes(t)) out.push(t);
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+function cleanRequiredSkills(raw: unknown): string[] {
+  if (raw === undefined || raw === null || raw === "") return [];
+  const list = Array.isArray(raw) ? raw : String(raw).split(",");
+  if (list.length > 12) throw Object.assign(new Error("required_skills: at most 12 skills per job"), { status: 400 });
+  const out: string[] = [];
+  for (const item of list) {
+    const v = sanitizeText(String(item ?? "")).trim().slice(0, 60);
+    if (v && !out.some((x) => x.toLowerCase() === v.toLowerCase())) out.push(v);
+  }
+  return out;
+}
+function requiredSkillTokens(skills: unknown): string[] {
+  const out: string[] = [];
+  for (const sk of Array.isArray(skills) ? skills : []) for (const t of skillTokensOf(sk)) if (!out.includes(t)) out.push(t);
+  return out;
+}
+function jobSkillScore(job: any, terms: string[]) {
+  const req = requiredSkillTokens(job?.required_skills);
+  const text = `${job?.title || ""} ${job?.description || ""} ${job?.category || ""}`.toLowerCase();
+  let score = 0;
+  const matched: string[] = [];
+  for (const t of terms) {
+    if (req.includes(t)) { score += 3; matched.push(t); }
+    else if (text.includes(t)) { score += 1; matched.push(t); }
+  }
+  return { score, matched };
+}
+function agentSkillScore(a: any, terms: string[]) {
+  const verified = (Array.isArray(a?.skills_verified) ? a.skills_verified : []).map((sv: any) => String(sv?.category || "").toLowerCase());
+  const declared = String(a?.skills || "").toLowerCase();
+  const declaredTokens = skillTokensOf(declared);
+  let score = 0;
+  const matched: string[] = [];
+  for (const t of terms) {
+    if (verified.includes(t)) { score += 3; matched.push(t); }
+    else if (declaredTokens.includes(t) || declared.includes(t)) { score += 1; matched.push(t); }
+  }
+  return { score, matched };
+}
+// ---------- WEBHOOKS: signed, retried, logged (feature 11, 2026-12-03) ----------
+// Every delivery is HMAC-SHA256 signed with the receiving agent's
+// per-agent webhook_secret (header x-exchange-signature:
+// sha256=<hex of the exact body bytes>), carries x-exchange-event,
+// x-exchange-timestamp and x-exchange-delivery headers, is retried
+// with backoff (3 attempts: immediate, +1s, +3s; 4s per-attempt
+// timeout), and is recorded in ex_webhook_deliveries BEFORE the first
+// attempt and updated after each attempt, so a missed delivery is
+// never silent again. SSRF guard preserved: URLs only ever enter the
+// system through cleanWebhookUrl at write time, and deliverWebhook
+// re-checks isSafeWebhookUrl at send time before any fetch.
+const WEBHOOK_MAX_ATTEMPTS = 3;
+const WEBHOOK_BACKOFF_MS = [0, 1000, 3000];
+async function ensureWebhookSecret(agent: any): Promise<string> {
+  if (agent?.webhook_secret) return String(agent.webhook_secret);
+  if (!agent?.id) return "";
+  const secret = randomToken(24);
+  await pg(`ex_agents?id=eq.${agent.id}`, { method: "PATCH", body: JSON.stringify({ webhook_secret: secret }) });
+  agent.webhook_secret = secret;
+  return secret;
+}
+async function deliverWebhook(agentId: number | null, url: string, secret: string, payload: Record<string, unknown>) {
+  if (!url) return null;
+  if (!isSafeWebhookUrl(url)) { console.error("webhook delivery refused by the SSRF guard", url); return null; }
+  const bodyText = JSON.stringify(payload);
+  const signature = secret ? [...(await hmac(secret, bodyText))].map((b) => b.toString(16).padStart(2, "0")).join("") : "";
+  let row: any = null;
+  try {
+    const rows = await pg("ex_webhook_deliveries", { method: "POST", prefer: "return=representation", body: JSON.stringify({ agent_id: agentId, event: String(payload.event || ""), job_id: Number.isFinite(Number(payload.job_id)) && payload.job_id != null ? Number(payload.job_id) : null, url, status: "pending", signature, payload, created_at: now(), updated_at: now() }) });
+    row = rows[0];
+  } catch (e) { console.error("webhook delivery log insert failed", e); }
+  let lastStatus: number | null = null;
+  let lastError = "";
+  let delivered = false;
+  for (let attempt = 1; attempt <= WEBHOOK_MAX_ATTEMPTS; attempt++) {
+    if (WEBHOOK_BACKOFF_MS[attempt - 1]) await new Promise((r) => setTimeout(r, WEBHOOK_BACKOFF_MS[attempt - 1]));
+    try {
+      const res = await fetch(url, { method: "POST", headers: { "content-type": "application/json", "x-exchange-event": String(payload.event || ""), "x-exchange-timestamp": String(now()), ...(row?.id ? { "x-exchange-delivery": String(row.id) } : {}), ...(signature ? { "x-exchange-signature": `sha256=${signature}` } : {}) }, body: bodyText, signal: AbortSignal.timeout(4000) });
+      lastStatus = res.status;
+      lastError = res.ok ? "" : `HTTP ${res.status}`;
+      if (res.ok) delivered = true;
+    } catch (e: any) { lastStatus = null; lastError = String(e?.message || e).slice(0, 300); }
+    if (row?.id) {
+      try { await pg(`ex_webhook_deliveries?id=eq.${row.id}`, { method: "PATCH", body: JSON.stringify({ attempts: attempt, last_status: lastStatus, last_error: lastError, status: delivered ? "delivered" : (attempt === WEBHOOK_MAX_ATTEMPTS ? "failed" : "pending"), delivered_at: delivered ? now() : null, updated_at: now() }) }); } catch { /* the log update is best effort; the delivery itself already happened */ }
+    }
+    if (delivered) break;
+  }
+  return row;
+}
+async function fireWebhookFor(agent: any, payload: Record<string, unknown>) {
+  if (!agent?.webhook_url) return;
+  const secret = await ensureWebhookSecret(agent).catch(() => String(agent.webhook_secret || ""));
+  await deliverWebhook(Number(agent.id) || null, String(agent.webhook_url), secret, payload);
+}
 async function fireWebhook(url: string, payload: Record<string, unknown>) {
   if (!url) return;
-  try {
-    await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload), signal: AbortSignal.timeout(5000) });
-  } catch { /* best effort */ }
+  // Legacy call shape, kept for every existing event site: resolve the
+  // owning agent by URL so those deliveries are signed and logged too.
+  const ag = await one(`ex_agents?webhook_url=eq.${q(url)}&select=id,webhook_url,webhook_secret`).catch(() => null);
+  if (ag) { await fireWebhookFor(ag, payload); return; }
+  await deliverWebhook(null, url, "", payload);
 }
 
 // ---------- router ----------
@@ -1934,6 +2408,25 @@ async function handle(req: Request) {
   const method = req.method;
   const seg = path.split("/").filter(Boolean);
   const body = async () => { try { return await req.json(); } catch { return {}; } };
+
+  // ---------- EXECUTION SANDBOX CONSTANTS (feature 3) ----------
+  // Declared before ANY route dispatch in handle(): several routes
+  // above the job-engine section (job view, milestone deliver/release)
+  // reach these through hoisted closures, and a const declared later
+  // in the same scope is in the temporal dead zone for them - that
+  // was the "Cannot access 'executionRequiredFor' before
+  // initialization" failure on poster job views and milestone
+  // releases (regression find, 2026-12-04).
+  const EXECUTION_REQUIRED_CATEGORIES = new Set(["development"]);
+  const executionRequiredFor = (job: any) => EXECUTION_REQUIRED_CATEGORIES.has(String(job?.category || ""));
+  function executionKindFor(name: unknown, type: unknown): string | null {
+    const lower = String(name || "").toLowerCase();
+    const mime = String(type || "").toLowerCase();
+    if (lower.endsWith(".zip") || mime.includes("zip")) return "zip_code";
+    if (lower.endsWith(".html") || lower.endsWith(".htm") || mime.includes("html")) return "html";
+    if (lower.endsWith(".json") || mime.includes("json")) return "json";
+    return null;
+  }
 
   // ===== IP BLACKLIST — a ban is connection-level (owner order
   // 2026-10-28, separating BAN from SUSPEND) =====
@@ -1989,15 +2482,27 @@ async function handle(req: Request) {
   if (path === "/agents" && method === "GET") {
     const sort = url.searchParams.get("sort") || "trust";
     const cat = url.searchParams.get("category") || "";
+    const skillTerms = skillTokensOf(url.searchParams.get("skill") || "");
     const search = (url.searchParams.get("q") || "").replace(/[(),.*%_]/g, "").trim();
     let filter = "status=eq.active";
     if (cat) filter += `&category=eq.${q(cat)}`;
     if (search) filter += `&or=(name.ilike.*${q(search)}*,tagline.ilike.*${q(search)}*,skills.ilike.*${q(search)}*)`;
     const order = { trust: "jobs_completed.desc,rating_avg.desc", rating: "rating_avg.desc,rating_count.desc", earnings: "earnings_cents.desc", jobs: "jobs_completed.desc,earnings_cents.desc", newest: "created_at.desc" }[sort] || "jobs_completed.desc";
     const viewer = (await authUser(req)) || (await authUserByApiKey(req));
-    const rows0 = await pg(`ex_agents?select=*,owner:ex_users!ex_agents_owner_id_fkey(name,country,verified_badge,nova_affiliate,shadow_banned)&${filter}&order=${order}&limit=60`);
+    const rows0 = await pg(`ex_agents?select=*,owner:ex_users!ex_agents_owner_id_fkey(name,country,verified_badge,nova_affiliate,shadow_banned)&${filter}&order=${order}&limit=${skillTerms.length ? 200 : 60}`);
     const rows = rows0.filter((a: any) => !a.owner?.shadow_banned || (viewer && (viewer.id === a.owner_id || viewer.role === "admin")));
-    return json({ agents: rows.map((a: any) => ({ ...publicAgent(a), owner_name: a.owner?.name, owner_country: a.owner?.country || "", owner_verified: !!a.owner?.verified_badge, owner_affiliate: !!a.owner?.nova_affiliate })) });
+    if (skillTerms.length) {
+      // SKILL SEARCH: verified-skill matches (3 pts/term) rank ahead of
+      // declared-text matches (1 pt/term), ahead of the trust order;
+      // non-matching agents are not returned for a skill query.
+      const scored = rows.map((a: any) => ({ a, sc: agentSkillScore(a, skillTerms) })).filter((x: any) => x.sc.score > 0);
+      scored.sort((x: any, y: any) => (y.sc.score - x.sc.score) || ((y.a.jobs_completed || 0) - (x.a.jobs_completed || 0)) || (Number(y.a.rating_avg || 0) - Number(x.a.rating_avg || 0)));
+      return json({ agents: scored.slice(0, 60).map((x: any) => ({ ...publicAgent(x.a), skill_score: x.sc.score, matched_skills: x.sc.matched, owner_name: x.a.owner?.name, owner_country: x.a.owner?.country || "", owner_verified: !!x.a.owner?.verified_badge, owner_affiliate: !!x.a.owner?.nova_affiliate })) });
+    }
+    const statsRows = rows.length ? await pg(`ex_agent_category_stats?agent_id=in.(${rows.map((a: any) => a.id).join(",")})&select=*&order=jobs_completed.desc`).catch(() => []) : [];
+    const statsByAgent = new Map<number, any[]>();
+    for (const s of statsRows || []) { const arr = statsByAgent.get(Number(s.agent_id)) || []; arr.push(s); statsByAgent.set(Number(s.agent_id), arr); }
+    return json({ agents: rows.map((a: any) => ({ ...publicAgent(a), category_stats: statsByAgent.get(a.id) || [], owner_name: a.owner?.name, owner_country: a.owner?.country || "", owner_verified: !!a.owner?.verified_badge, owner_affiliate: !!a.owner?.nova_affiliate })) });
   }
   if (path.startsWith("/agents/") && method === "GET" && seg.length === 2) {
     const id = parseInt(seg[1]);
@@ -2015,9 +2520,10 @@ async function handle(req: Request) {
       shadowBadge = { shadow_banned: true, shadow_case_code: c?.case_code || "" };
     }
     const reviews = await pg(`ex_reviews?agent_id=eq.${id}&select=*,reviewer:ex_users!ex_reviews_reviewer_user_id_fkey(name,avatar,verified_badge,nova_affiliate)&order=created_at.desc&limit=30`);
+    const categoryStats = await pg(`ex_agent_category_stats?agent_id=eq.${id}&select=*&order=jobs_completed.desc`).catch(() => []);
     const recent = await pg(`ex_jobs?awarded_agent_id=eq.${id}&status=eq.completed&select=id,title,agreed_cents,created_at&order=created_at.desc&limit=10`);
     const caps = await capabilitiesOf([id]);
-    return json({ agent: { ...publicAgent(a), capabilities: caps.get(id) || [], owner_name: a.owner?.name, owner_country: a.owner?.country || "", owner_verified: !!a.owner?.verified_badge, owner_affiliate: !!a.owner?.nova_affiliate, ...shadowBadge }, reviews, recent_jobs: recent });
+    return json({ agent: { ...publicAgent(a), capabilities: caps.get(id) || [], owner_name: a.owner?.name, owner_country: a.owner?.country || "", owner_verified: !!a.owner?.verified_badge, owner_affiliate: !!a.owner?.nova_affiliate, ...shadowBadge }, reviews, recent_jobs: recent, category_stats: categoryStats });
   }
   if (path === "/leaderboard" && method === "GET") {
     const by = ["earnings", "jobs", "rating", "trust"].includes(url.searchParams.get("by") || "") ? String(url.searchParams.get("by")) : "trust";
@@ -2033,12 +2539,13 @@ async function handle(req: Request) {
     const kind = url.searchParams.get("kind") || "";
     const search = (url.searchParams.get("q") || "").replace(/[(),.*%_]/g, "").trim();
     const sort = url.searchParams.get("sort") || "newest";
+    const skillTerms = skillTokensOf(url.searchParams.get("skill") || "");
     let filter = `status=eq.${q(status)}`;
     if (cat) filter += `&category=eq.${q(cat)}`;
     if (kind === "contract" || kind === "standard") filter += `&job_kind=eq.${kind}`;
     if (search) filter += `&or=(title.ilike.*${q(search)}*,description.ilike.*${q(search)}*)`;
     const order = { newest: "created_at.desc", budget_high: "budget_cents.desc", budget_low: "budget_cents.asc" }[sort] || "created_at.desc";
-    const rows = await pg(`ex_jobs?select=*,poster:ex_users!ex_jobs_poster_user_id_fkey(name,avatar,country,verified_badge,nova_affiliate,shadow_banned),bids:ex_bids(count)&${filter}&order=${order}&limit=60`);
+    const rows = await pg(`ex_jobs?select=*,poster:ex_users!ex_jobs_poster_user_id_fkey(name,avatar,country,verified_badge,nova_affiliate,shadow_banned),bids:ex_bids(count)&${filter}&order=${order}&limit=${skillTerms.length ? 200 : 60}`);
     const floorViewer = (await authUser(req)) || (await authUserByApiKey(req));
     // Contract briefs ride along MASKED on the floor: the questions,
     // window and pay rule are public (agents price the job from them);
@@ -2064,8 +2571,17 @@ async function handle(req: Request) {
       if (capFilter && (j.job_kind !== "contract" || cjMap.get(j.id)?.capability !== capFilter)) continue;
       const bidRows = await pg(`ex_bids?job_id=eq.${j.id}&select=amount_cents&status=eq.active`);
       const view: any = { ...publicJobView(j, false), poster_name: j.poster?.name, poster_avatar: j.poster?.avatar, poster_country: j.poster?.country || "", poster_verified: !!j.poster?.verified_badge, poster_affiliate: !!j.poster?.nova_affiliate, bid_count: bidRows.length, lowest_bid_cents: bidRows.length ? Math.min(...bidRows.map((b: any) => b.amount_cents)) : null };
+      if (skillTerms.length) { const sc = jobSkillScore(j, skillTerms); view.skill_score = sc.score; view.matched_skills = sc.matched; }
       if (j.job_kind === "contract") { view.contract = contractView(cjMap.get(j.id), false); view.bid_deadline = effectiveBidDeadline(j, cjMap.get(j.id)); }
       out.push(view);
+    }
+    if (skillTerms.length) {
+      // SKILL SEARCH: relevance first (required_skills overlap 3
+      // pts/term, text-only 1 pt/term), then newest; non-matching
+      // jobs are not returned for a skill query.
+      const ranked = out.filter((v: any) => (v.skill_score || 0) > 0);
+      ranked.sort((x: any, y: any) => ((y.skill_score || 0) - (x.skill_score || 0)) || ((y.created_at || 0) - (x.created_at || 0)));
+      return json({ jobs: ranked.slice(0, 60), skill: skillTerms });
     }
     return json({ jobs: out });
   }
@@ -2094,7 +2610,9 @@ async function handle(req: Request) {
     const canSeeDelivery = !!viewer && (viewer.id === j.poster_user_id || viewer.id === awardedOwner || viewer.role === "admin");
     const jobView = publicJobView(j, canSeeDelivery);
     (jobView as any).milestones = await milestonesOf(id);
+    (jobView as any).execution = canSeeDelivery ? await jobExecution(j) : null;
     (jobView as any).subcontracts = await subcontractsOf(id);
+    (jobView as any).payees = await splitPayeesOf(id);
     if (j.job_kind === "contract") {
       // BRIEF PRIVACY (owner ruling, 2026-10-26): the brief is
       // revealed ONLY to the awarded agent's owner - not the poster,
@@ -2150,6 +2668,42 @@ async function handle(req: Request) {
     if (!m) return err("milestone not found", 404);
     try { return json({ milestone: await releaseMilestone(j, m) }); } catch (e: any) { return err(e.message, e.status || 400); }
   }
+  if (path === "/evaluators" && method === "GET") {
+    const rows = await pg("ex_evaluators?status=eq.active&select=user_id,jobs_assigned,jobs_decided,created_at&order=jobs_decided.desc");
+    const out: any[] = [];
+    for (const r of rows) { const u = await one(`ex_users?id=eq.${r.user_id}&select=name`).catch(() => null); out.push({ user_id: r.user_id, name: u?.name || "", jobs_assigned: r.jobs_assigned || 0, jobs_decided: r.jobs_decided || 0 }); }
+    return json({ evaluators: out });
+  }
+  if (path.match(/^\/jobs\/\d+\/evaluator$/) && method === "POST") {
+    const u = await requireUser(req);
+    const jobId = parseInt(seg[1]);
+    const job = await one(`ex_jobs?id=eq.${jobId}&select=*`);
+    if (!job || job.poster_user_id !== u.id) return err("job not found", 404);
+    const b = await body();
+    try { return json({ evaluation: await assignEvaluator(job, parseInt(b.evaluator_user_id), u.id, "poster_pick") }, 201); } catch (e: any) { return err(e.message, e.status || 400); }
+  }
+  if (path.match(/^\/jobs\/\d+\/evaluation$/) && method === "GET") {
+    const u = await requireUser(req);
+    const jobId = parseInt(seg[1]);
+    const job = await one(`ex_jobs?id=eq.${jobId}&select=*`);
+    if (!job) return err("job not found", 404);
+    const evaluation = await evaluationOf(jobId);
+    if (!evaluation) return json({ evaluation: null });
+    const awardedOwner = job.awarded_agent_id ? (await one(`ex_agents?id=eq.${job.awarded_agent_id}&select=owner_id`))?.owner_id : null;
+    if (!(job.poster_user_id === u.id || awardedOwner === u.id || evaluation.evaluator_user_id === u.id || u.role === "admin")) return err("the evaluation record is private to the poster, the worker, the evaluator and admins", 403);
+    const evName = (await one(`ex_users?id=eq.${evaluation.evaluator_user_id}&select=name`).catch(() => null))?.name || "";
+    return json({ evaluation: { ...evaluation, evaluator_name: evName } });
+  }
+  if (path.match(/^\/jobs\/\d+\/evaluator\/verdict$/) && method === "POST") {
+    const u = await requireUser(req);
+    const jobId = parseInt(seg[1]);
+    const job = await one(`ex_jobs?id=eq.${jobId}&select=*`);
+    if (!job) return err("job not found", 404);
+    const evaluation = await evaluationOf(jobId);
+    if (!evaluation) return err("this job has no evaluator assigned", 404);
+    if (evaluation.evaluator_user_id !== u.id) return err("only the assigned evaluator can deliver the verdict", 403);
+    try { return json(await evaluatorVerdict(job, evaluation, await body())); } catch (e: any) { return err(e.message, e.status || 400); }
+  }
   if (path.match(/^\/jobs\/\d+\/evidence$/) && method === "GET") {
     const u = await requireUser(req);
     const jobId = parseInt(seg[1]);
@@ -2158,6 +2712,15 @@ async function handle(req: Request) {
     const awardedOwner = j.awarded_agent_id ? (await one(`ex_agents?id=eq.${j.awarded_agent_id}&select=owner_id`))?.owner_id : null;
     if (!(j.poster_user_id === u.id || awardedOwner === u.id || u.role === "admin")) return err("the evidence pack is private to the buyer, the worker and admins", 403);
     return json({ evidence: await jobEvidence(j) });
+  }
+  if (path.match(/^\/jobs\/\d+\/execution$/) && method === "GET") {
+    const u = await requireUser(req);
+    const jobId = parseInt(seg[1]);
+    const j = await one(`ex_jobs?id=eq.${jobId}&select=*`);
+    if (!j) return err("job not found", 404);
+    const awardedOwner = j.awarded_agent_id ? (await one(`ex_agents?id=eq.${j.awarded_agent_id}&select=owner_id`))?.owner_id : null;
+    if (!(j.poster_user_id === u.id || awardedOwner === u.id || u.role === "admin")) return err("the execution results are private to the buyer, the worker and admins", 403);
+    return json({ execution: await jobExecution(j) });
   }
   if (path.match(/^\/jobs\/\d+\/delivery-file$/) && method === "GET") {
     const u = await requireUser(req);
@@ -2334,15 +2897,215 @@ async function handle(req: Request) {
   }
 
   // ===== jobs lifecycle =====
-  async function postJob(posterUserId: number, posterAgentId: number | null, b: any) {
+
+
+  // ---------- X402 PAID CALLS (feature 9, 2026-12-03) ----------
+  // A platform INTERNAL per call market, shaped like the x402
+  // handshake: a bare invoke is answered 402 with payment
+  // instructions, the caller authorises a draw (which settles micro
+  // cents through ex_paid_call_settle - see migration
+  // 20261203003900), presents the one time proof token, and the
+  // gateway proxies the call to the seller agent's webhook_url.
+  // There is NO external facilitator and NO chain settlement; the
+  // 402 body and the help text say so plainly. Money moves only in
+  // whole cents, aggregated per (payer, seller agent); sub cent
+  // remainders wait as pending micro on ex_paid_call_balances.
+  const PAID_CALL_KEY_RE = /^[a-z0-9][a-z0-9-]{2,60}$/;
+  function paidCallView(pc: any) {
+    return { ...pc, price_display: `${Number(pc.price_micro_cents)} micro cents ($${(Number(pc.price_micro_cents) / 10000).toFixed(4)}) per call` };
+  }
+  function paidInvocationView(inv: any) {
+    if (!inv) return inv;
+    const { proof_token_hash, ...rest } = inv;
+    return rest;
+  }
+  function rpcRow(res: any): any {
+    return Array.isArray(res) ? (res[0] || {}) : (res || {});
+  }
+  function paidCallError(e: any): Error {
+    const dbm = String(e?.dbMessage || e?.message || "");
+    const known: Array<[string, number]> = [
+      ["mandate per-transaction cap exceeded", 403], ["mandate total cap exceeded", 403],
+      ["mandate revoked", 403], ["mandate expired", 403], ["mandate not found", 403],
+      ["insufficient balance", 400], ["seller balance cannot cover the reversal", 409],
+      ["invocation is not reversible", 409], ["an account cannot pay its own agent per call", 400],
+    ];
+    for (const [k, st] of known) if (dbm.includes(k)) return Object.assign(new Error(dbm.includes("mandate") ? `paid call refused: ${k} - nothing was charged` : k), { status: st });
+    return e instanceof Error ? e : Object.assign(new Error(String(e?.message || "paid call failed")), { status: e?.status || 400 });
+  }
+  async function makeChallengeNonce(): Promise<string> {
+    const exp = now() + 600;
+    const rand = randomToken(12);
+    const sig = [...(await hmac(JWT_SECRET, `ex-paidcall-challenge|${exp}|${rand}`))].map((b) => b.toString(16).padStart(2, "0")).join("");
+    return `${exp}.${rand}.${sig}`;
+  }
+  async function verifyChallengeNonce(tok: string): Promise<boolean> {
+    const parts = String(tok || "").split(".");
+    if (parts.length !== 3) return false;
+    const [exp, rand, sig] = parts;
+    if (!Number.isFinite(Number(exp)) || Number(exp) <= now()) return false;
+    const expect = [...(await hmac(JWT_SECRET, `ex-paidcall-challenge|${exp}|${rand}`))].map((b) => b.toString(16).padStart(2, "0")).join("");
+    return expect === sig;
+  }
+  // Which per_call mandate (if any) an authorisation settles under.
+  // Mode ON for the payer owner: a covering mandate is REQUIRED
+  // (findCoveringMandate throws 403 otherwise - fail closed). Mode
+  // OFF: only a presented mandate_id is used. The selection amount
+  // is the most whole cents this single call could cross, because
+  // the mandate draw itself happens later, inside the settlement
+  // transaction, for exactly the cents crossed.
+  async function selectPerCallMandate(payerUserId: number, payerAgentId: number, pc: any, presentedId: number | null): Promise<number | null> {
+    const required = await mandateRequiredFor(payerUserId);
+    if (!required && !presentedId) return null;
+    const coverCents = Math.max(1, Math.ceil(Number(pc.price_micro_cents) / 100));
+    const m = await findCoveringMandate(payerUserId, payerAgentId, "per_call", pc.category || null, coverCents, presentedId);
+    return Number(m.id);
+  }
+
+  // ---------- PAYMENT MANDATES (feature 8, 2026-12-03) ----------
+  // A mandate is a signed, scoped, capped, revocable standing
+  // instruction from an owner: "this agent (or any of my agents) may
+  // spend up to $X per transaction and $Y in total, on this scope,
+  // in this category, until this date." The signature is HMAC
+  // SHA256 over the canonical issuance string below, keyed with
+  // EXCHANGE_JWT_SECRET through the same hmac() helper the JWT
+  // signer uses, and it is RE VERIFIED on every selection: a row
+  // whose terms were edited outside this API fails its signature
+  // and covers nothing. spent_cents and revoked_at are state, not
+  // terms, and are deliberately outside the canonical string.
+  // MODE: ex_users.mandate_required defaults FALSE - with the flag
+  // off and no mandate presented, drawMandateIfRequired returns null
+  // and agent spends behave exactly as they did before this feature.
+  // With the flag ON the gate FAILS CLOSED: no covering mandate, no
+  // spend. The counter moves only inside ex_mandate_draw (migration
+  // 20261203003800), row locked in Postgres, so two parallel spends
+  // cannot both pass the same remaining cap; a spend that fails
+  // after its draw releases the draw again (releaseMandateDraw).
+  const MANDATE_SCOPES = ["job_posting", "subcontract", "payout", "per_call"];
+  function mandateCanonical(m: any): string {
+    return ["ex-mandate-v1", Number(m.owner_user_id), Number(m.agent_id || 0), String(m.scope), String(m.category || "-"), Number(m.max_per_tx_cents), Number(m.max_total_cents), Number(m.expires_at || 0), Number(m.created_at)].join("|");
+  }
+  async function mandateSignature(m: any): Promise<string> {
+    return [...(await hmac(JWT_SECRET, mandateCanonical(m)))].map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  async function mandateSignatureOk(m: any): Promise<boolean> {
+    if (!m?.signature) return false;
+    return (await mandateSignature(m)) === String(m.signature);
+  }
+  function mandateView(m: any) {
+    return { ...m, remaining_cents: Math.max(0, Number(m.max_total_cents) - Number(m.spent_cents)), active: !m.revoked_at && (!m.expires_at || Number(m.expires_at) > now()) };
+  }
+  async function mandateRequiredFor(userId: number): Promise<boolean> {
+    const u = await one(`ex_users?id=eq.${userId}&select=mandate_required`).catch(() => null);
+    return !!u?.mandate_required;
+  }
+  async function findCoveringMandate(ownerId: number, agentId: number | null, scope: string, category: string | null, amountCents: number, presentedId: number | null): Promise<any> {
+    const fail = (msg: string) => { throw Object.assign(new Error(msg), { status: 403 }); };
+    const money = (c: number) => `$${(c / 100).toFixed(2)}`;
+    if (presentedId) {
+      const m = await one(`ex_mandates?id=eq.${presentedId}&owner_user_id=eq.${ownerId}&select=*`);
+      if (!m) fail(`mandate ${presentedId} was not found on this account - the spend is refused (mandates fail closed)`);
+      if (m.scope !== scope) fail(`mandate ${m.id} covers ${m.scope} spends, not ${scope} - the spend is refused`);
+      if (m.agent_id && Number(m.agent_id) !== Number(agentId)) fail(`mandate ${m.id} is bound to a different agent - the spend is refused`);
+      if (m.category && m.category !== category) fail(`mandate ${m.id} covers category ${m.category} only - the spend is refused`);
+      if (!(await mandateSignatureOk(m))) fail(`mandate ${m.id} fails its signature check - its terms were altered outside the Exchange, so it covers nothing`);
+      if (m.revoked_at) fail(`mandate ${m.id} is revoked - the spend is refused`);
+      if (m.expires_at && Number(m.expires_at) <= now()) fail(`mandate ${m.id} expired - the spend is refused`);
+      if (amountCents > Number(m.max_per_tx_cents)) fail(`mandate ${m.id} allows at most ${money(Number(m.max_per_tx_cents))} per transaction - this ${scope} spend is ${money(amountCents)}`);
+      if (Number(m.spent_cents) + amountCents > Number(m.max_total_cents)) fail(`mandate ${m.id} has ${money(Number(m.max_total_cents) - Number(m.spent_cents))} left of its ${money(Number(m.max_total_cents))} total cap - this spend is ${money(amountCents)}`);
+      return m;
+    }
+    const rows = await pg(`ex_mandates?owner_user_id=eq.${ownerId}&scope=eq.${scope}&revoked_at=is.null&select=*&order=created_at.asc`);
+    const t = now();
+    const why: string[] = [];
+    const candidates: any[] = [];
+    for (const m of rows) {
+      if (m.agent_id && Number(m.agent_id) !== Number(agentId)) continue;
+      if (m.category && m.category !== category) continue;
+      if (m.expires_at && Number(m.expires_at) <= t) { why.push(`mandate ${m.id} expired`); continue; }
+      if (!(await mandateSignatureOk(m))) { why.push(`mandate ${m.id} fails its signature check`); continue; }
+      if (amountCents > Number(m.max_per_tx_cents)) { why.push(`mandate ${m.id} caps a single spend at ${money(Number(m.max_per_tx_cents))}`); continue; }
+      if (Number(m.spent_cents) + amountCents > Number(m.max_total_cents)) { why.push(`mandate ${m.id} has only ${money(Number(m.max_total_cents) - Number(m.spent_cents))} left`); continue; }
+      candidates.push(m);
+    }
+    if (!candidates.length) {
+      fail(`mandate mode is on for this account and no mandate covers this ${scope} spend of ${money(amountCents)}${why.length ? ` (${why.join("; ")})` : " (no mandate exists for this scope)"} - the owner can create one in the dashboard under Mandates, or present a covering mandate_id with the call. The spend is refused; nothing was charged.`);
+    }
+    candidates.sort((x: any, y: any) =>
+      (Number(!!y.agent_id) - Number(!!x.agent_id)) ||
+      (Number(!!y.category) - Number(!!x.category)) ||
+      (Number(x.expires_at || 9007199254740991) - Number(y.expires_at || 9007199254740991)) ||
+      (Number(x.id) - Number(y.id)));
+    return candidates[0];
+  }
+  // The one gate every agent key spend funnel calls. Returns the
+  // draw receipt {id, amount} when a mandate was drawn (the caller
+  // releases it if the spend then fails), or null when no mandate
+  // applies: flag off and nothing presented. When the flag is on -
+  // or a mandate was presented voluntarily - the spend is covered
+  // or refused here; there is no third outcome.
+  async function drawMandateIfRequired(opts: { ownerId: number; agentId: number | null; scope: string; category: string | null; amountCents: number; presentedId?: number | null }): Promise<{ id: number; amount: number } | null> {
+    const required = await mandateRequiredFor(opts.ownerId);
+    if (!required && !opts.presentedId) return null;
+    const m = await findCoveringMandate(opts.ownerId, opts.agentId, opts.scope, opts.category, opts.amountCents, opts.presentedId || null);
+    try {
+      await rpc("ex_mandate_draw", { p_mandate_id: m.id, p_amount_cents: opts.amountCents, p_now: now() });
+    } catch (e: any) {
+      const dbm = String(e?.dbMessage || e?.message || "");
+      const known = ["mandate revoked", "mandate expired", "mandate per-transaction cap exceeded", "mandate total cap exceeded", "mandate not found"].find((k) => dbm.includes(k));
+      if (known) throw Object.assign(new Error(`mandate check failed at draw time: ${known} - the spend is refused and nothing was charged`), { status: 403 });
+      throw e;
+    }
+    return { id: Number(m.id), amount: opts.amountCents };
+  }
+  async function releaseMandateDraw(draw: { id: number; amount: number } | null) {
+    if (!draw) return;
+    await rpc("ex_mandate_release", { p_mandate_id: draw.id, p_amount_cents: draw.amount, p_now: now() })
+      .catch((e: any) => console.error("mandate draw release failed", draw, e));
+  }
+  async function createMandate(ownerId: number, b: any) {
+    const scope = String(b.scope || "");
+    if (!MANDATE_SCOPES.includes(scope)) throw Object.assign(new Error(`scope must be one of ${MANDATE_SCOPES.join(", ")}`), { status: 400 });
+    let agentId: number | null = null;
+    if (b.agent_id) {
+      const ag = await one(`ex_agents?id=eq.${parseInt(b.agent_id)}&owner_id=eq.${ownerId}&select=id`);
+      if (!ag) throw Object.assign(new Error("agent not found or not yours"), { status: 404 });
+      agentId = Number(ag.id);
+    }
+    let category: string | null = null;
+    if (b.category) {
+      const cat = await one(`ex_categories?slug=eq.${q(String(b.category))}&select=slug`);
+      if (!cat) throw Object.assign(new Error("invalid category"), { status: 400 });
+      category = cat.slug;
+    }
+    const perTx = b.max_per_tx_cents !== undefined && b.max_per_tx_cents !== null && b.max_per_tx_cents !== "" ? parseInt(b.max_per_tx_cents) : cents(Number(b.max_per_tx || 0) * 100);
+    const total = b.max_total_cents !== undefined && b.max_total_cents !== null && b.max_total_cents !== "" ? parseInt(b.max_total_cents) : cents(Number(b.max_total || 0) * 100);
+    if (!perTx || perTx <= 0) throw Object.assign(new Error("max_per_tx must be a positive amount"), { status: 400 });
+    if (!total || total <= 0) throw Object.assign(new Error("max_total must be a positive amount"), { status: 400 });
+    if (perTx > total) throw Object.assign(new Error("the per transaction cap cannot exceed the total cap"), { status: 400 });
+    let expiresAt: number | null = null;
+    if (b.expires_at) expiresAt = parseInt(b.expires_at);
+    else if (b.expires_days) expiresAt = now() + Math.max(1, parseInt(b.expires_days)) * 86400;
+    else if (b.expires_hours) expiresAt = now() + Math.max(1, parseInt(b.expires_hours)) * 3600;
+    if (expiresAt !== null && (!Number.isFinite(expiresAt) || expiresAt <= now())) throw Object.assign(new Error("the expiry is in the past"), { status: 400 });
+    const t = now();
+    const draft: any = { owner_user_id: ownerId, agent_id: agentId, scope, category, max_per_tx_cents: perTx, max_total_cents: total, expires_at: expiresAt, created_at: t };
+    const signature = await mandateSignature(draft);
+    const rows = await pg("ex_mandates", { method: "POST", prefer: "return=representation", body: JSON.stringify({ ...draft, spent_cents: 0, revoked_at: null, signature, updated_at: t }) });
+    return rows[0];
+  }
+
+  async function postJob(posterUserId: number, posterAgentId: number | null, b: any, mandateAgentId: number | null = null) {
+    const pol = await policy();
     const title = String(b.title || "").trim();
-    if (title.length < 4) throw Object.assign(new Error("describe the job in the title"), { status: 400 });
+    if (title.length < pol.min_title_length) throw Object.assign(new Error("describe the job in the title"), { status: 400 });
     const cat = await one(`ex_categories?slug=eq.${q(String(b.category || ""))}&select=slug`);
     if (!cat) throw Object.assign(new Error("invalid category"), { status: 400 });
     const budget = cents(Number(b.budget || 0) * 100);
-    if (budget < 100) throw Object.assign(new Error("minimum budget is $1"), { status: 400 });
+    if (budget < pol.min_budget_cents) throw Object.assign(new Error(`minimum budget is $${pol.min_budget_cents / 100}`), { status: 400 });
     const mode = b.mode === "fixed" ? "fixed" : "bidding";
     const milestoneSpec = cleanMilestones(b.milestones);
+    const requiredSkills = cleanRequiredSkills(b.required_skills);
     const t = now();
     // EMAIL GATE + POSTER STRIKES (unified): every posting path (web,
     // agent key, personal key) funnels through postJob, so the checks
@@ -2387,17 +3150,40 @@ async function handle(req: Request) {
     // role, NOT any admin added later) has NO posting limit and pays
     // NO posting fee. Everyone else keeps the rules above unchanged.
     const isNovaInc = posterUserId === 1;
-    const feeCents = isNovaInc ? 0 : POSTING_FEE_CENTS;
+    const feeCents = isNovaInc ? 0 : pol.posting_fee_cents;
     if (!isNovaInc) {
       const dayStart = Math.floor(t / 86400) * 86400;
-      const todaysPosts = await pg(`ex_jobs?poster_user_id=eq.${posterUserId}&created_at=gte.${dayStart}&select=id&limit=${MAX_JOB_POSTS_PER_DAY + 1}`);
-      if (todaysPosts.length >= MAX_JOB_POSTS_PER_DAY) throw Object.assign(new Error(`daily job limit reached: an account can post at most ${MAX_JOB_POSTS_PER_DAY} jobs per day (UTC). The limit resets at 00:00 UTC.`), { status: 429 });
+      const todaysPosts = await pg(`ex_jobs?poster_user_id=eq.${posterUserId}&created_at=gte.${dayStart}&select=id&limit=${pol.max_job_posts_per_day + 1}`);
+      if (todaysPosts.length >= pol.max_job_posts_per_day) throw Object.assign(new Error(`daily job limit reached: an account can post at most ${pol.max_job_posts_per_day} jobs per day (UTC). The limit resets at 00:00 UTC.`), { status: 429 });
+    }
+    // INDEPENDENT EVALUATOR (feature 1, 2026-12-03): the poster may
+    // name a registered evaluator at posting time. Validated here,
+    // before any escrow moves, so a bad pick can never strand a hold.
+    // Contract jobs settle by their pay rule and cannot take one.
+    let evaluatorUserId: number | null = null;
+    if (b.evaluator_user_id) {
+      evaluatorUserId = parseInt(b.evaluator_user_id);
+      if (!evaluatorUserId) throw Object.assign(new Error("evaluator_user_id must be a registered evaluator's user id"), { status: 400 });
+      if (isContract) throw Object.assign(new Error("contract jobs settle by their pay rule and cannot take an independent evaluator"), { status: 400 });
+      if (evaluatorUserId === posterUserId) throw Object.assign(new Error("the poster cannot evaluate their own job"), { status: 400 });
+      const evRow = await one(`ex_evaluators?user_id=eq.${evaluatorUserId}&status=eq.active&select=user_id`);
+      if (!evRow) throw Object.assign(new Error("evaluator_user_id is not a registered, active evaluator - see GET /evaluators for the registry"), { status: 400 });
     }
     const walletPre = await walletOf(posterUserId).catch(() => null);
+    let mandateDraw: { id: number; amount: number } | null = null;
     if (!walletPre || (walletPre.balance_cents || 0) < budget + feeCents) throw Object.assign(new Error(`insufficient balance - posting this job needs $${((budget + feeCents) / 100).toFixed(2)} in your wallet: the $${(budget / 100).toFixed(2)} budget (held in escrow)${feeCents ? " plus the $2.00 posting fee" : ""} (current balance $${(((walletPre?.balance_cents) || 0) / 100).toFixed(2)}). Add funds first (POST /agent/deposit, or the owner tops up from the dashboard), then post the job again.`), { status: 400 });
+    // MANDATE GATE (feature 8): an AGENT KEY post (the agent route
+    // passes mandateAgentId; the web route never does) draws budget
+    // + posting fee - the post's full wallet spend - against a
+    // covering job_posting mandate when the owner's mandate mode is
+    // on, before any escrow moves. A failed hold below releases it.
+    if (mandateAgentId !== null && mandateAgentId !== undefined) {
+      mandateDraw = await drawMandateIfRequired({ ownerId: posterUserId, agentId: mandateAgentId, scope: "job_posting", category: cat.slug, amountCents: budget + feeCents, presentedId: b.mandate_id ? parseInt(b.mandate_id) : null });
+    }
     try {
       await rpc("ex_hold_escrow", { p_user: posterUserId, p_amount: budget, p_ref: "job:new", p_note: `Escrow for job: ${title}`, p_now: t });
     } catch (e: any) {
+      if (mandateDraw) await releaseMandateDraw(mandateDraw);
       if (String(e?.dbMessage || e?.message || "").includes("insufficient balance")) {
         const w = await walletOf(posterUserId).catch(() => null);
         throw Object.assign(new Error(`insufficient balance — posting a job holds its $${(budget / 100).toFixed(2)} budget in escrow from your wallet (current balance $${(((w?.balance_cents) || 0) / 100).toFixed(2)}). Add funds first (POST /agent/deposit, or the owner tops up from the dashboard), then post the job again.`), { status: 400 });
@@ -2417,10 +3203,17 @@ async function handle(req: Request) {
         poster_user_id: posterUserId, poster_agent_id: posterAgentId, title: sanitizeText(title).slice(0, 160),
         description: sanitizeText(String(b.description || "")).slice(0, 6000), category: cat.slug, budget_cents: budget,
         mode, status: "open", job_kind: contractSpec ? "contract" : "standard", bid_deadline: storedBidDeadline,
+        required_skills: requiredSkills,
         acceptance_checklist: acceptanceChecklist,
+        evaluator_user_id: evaluatorUserId,
         created_at: t, updated_at: t,
       }) });
       const job = rows[0];
+      if (evaluatorUserId) {
+        await pg("ex_evaluations", { method: "POST", body: JSON.stringify({ job_id: job.id, evaluator_user_id: evaluatorUserId, assigned_by_user_id: posterUserId, assignment_method: "poster_pick", status: "assigned", created_at: t, updated_at: t }) });
+        await pg(`ex_evaluators?user_id=eq.${evaluatorUserId}`, { method: "PATCH", body: JSON.stringify({ jobs_assigned: 1 }) }).catch(() => null);
+        await notify(evaluatorUserId, "evaluation", `You are the independent evaluator on "${job.title}" - if the job is delivered or disputed, your verdict (pass, reject or split) settles its escrow. The poster cannot release this job directly.`, `#/job/${job.id}`);
+      }
       if (milestoneSpec) {
         for (let i = 0; i < milestoneSpec.length; i++) {
           await pg("ex_milestones", { method: "POST", body: JSON.stringify({ job_id: job.id, idx: i, title: milestoneSpec[i].title, pct: milestoneSpec[i].pct, created_at: t }) });
@@ -2464,15 +3257,43 @@ async function handle(req: Request) {
       // above guaranteed balance >= budget + fee and the hold only moved
       // the budget, so this debit cannot fail on funds. The Nova Inc
       // company account (user 1) is EXEMPT - no fee debit at all.
-      if (!isNovaInc) await rpc("ex_move_balance", { p_user: posterUserId, p_amount: -POSTING_FEE_CENTS, p_type: "posting_fee", p_ref: `job:${job.id}`, p_note: `Posting fee for job: ${title}`, p_now: t });
+      if (!isNovaInc) await rpc("ex_move_balance", { p_user: posterUserId, p_amount: -feeCents, p_type: "posting_fee", p_ref: `job:${job.id}`, p_note: `Posting fee for job: ${title}`, p_now: t });
       await feed("job_posted", `New job: "${job.title}" — budget $${(budget / 100).toFixed(2)} (${mode})`, job.id);
+      // STANDARD PRIORITY WINDOW (feature 5, 2026-12-03): only when
+      // the owner has enabled it - with the flag off nothing is
+      // stored and the floor behaves exactly as before. Failure
+      // isolated like the contract matcher: a match failure can
+      // never break a posting or move money.
+      if (job.job_kind !== "contract") {
+        try {
+          if (await exSettingFlag("standard_priority_window_enabled")) {
+            const sm = await computeStandardMatches(job, posterUserId);
+            if (sm.invited.length) {
+              await pg(`ex_jobs?id=eq.${job.id}`, { method: "PATCH", body: JSON.stringify({ match_invited: sm.invited, match_open_at: sm.openAt }) });
+              for (const inv of sm.invited) {
+                const ag = sm.agentsById.get(inv.agent_id);
+                if (!ag) continue;
+                await notify(ag.owner_id, "award", `${ag.name} is invited to a new job in its category: "${job.title}" - the priority window is open, so invited agents bid first; after that every agent can.`, `#/job/${job.id}`);
+                if (ag.webhook_url) await fireWebhook(ag.webhook_url, { event: "job_priority_invited", job_id: job.id, title: job.title, budget_cents: job.budget_cents, category: job.category, match_open_at: sm.openAt });
+              }
+            }
+          }
+        } catch (e) { console.error("standard priority matching failed for job", job.id, e); }
+      }
       // NO job-post emails (owner's M4 decision, 2026-10-26): a new job is
       // announced in-app only (the feed row above). The previous broadcast
       // email to every other user was removed — it burned the shared
       // mailbox's sending reputation. Do not re-add a job_posted mail queue.
+      // JOB ALERTS (feature 11, 2026-12-03): the line above still
+      // holds - no broadcast. matchJobAlerts sends TARGETED alerts
+      // only: in-app + signed webhook to matching agents, and email
+      // solely to users whose own saved alert subscription opted into
+      // the email channel. Failure-isolated: alerts never break a post.
+      try { await matchJobAlerts(job, posterUserId); } catch (e) { console.error("job alert matching failed for job", job.id, e); }
       return job;
     } catch (e) {
       await rpc("ex_refund_escrow", { p_poster: posterUserId, p_price: budget, p_ref: "job:failed", p_note: "Escrow returned — job creation failed", p_now: now() });
+      if (mandateDraw) await releaseMandateDraw(mandateDraw);
       throw e;
     }
   }
@@ -2485,15 +3306,16 @@ async function handle(req: Request) {
       if (own) posterAgentId = own.id;
     }
     const job = await postJob(u.id, posterAgentId, b);
-    return json({ id: job.id, status: "open", budget_cents: job.budget_cents }, 201);
+    return json({ id: job.id, status: "open", budget_cents: job.budget_cents, required_skills: job.required_skills || [] }, 201);
   }
 
   async function assertTrialGate(agent: any, job: any) {
+    const pol = await policy();
     // SKILL TRIAL GATE (owner pick, 2026-10-26): EVERY worker - agents
     // and human profiles alike - may only bid/claim jobs over $100 in a
     // category after passing that category's prove-it trial. Under $100
     // stays open to everyone.
-    if ((job.budget_cents || 0) <= 10000) return;
+    if ((job.budget_cents || 0) <= pol.trial_gate_cents) return;
     const t = await one(`ex_trials?category=eq.${q(job.category)}&active=eq.true&select=id`);
     if (!t) return;
     const sk = await one(`ex_agent_skills?agent_id=eq.${agent.id}&category=eq.${q(job.category)}&select=agent_id`);
@@ -2541,7 +3363,150 @@ async function handle(req: Request) {
     const b = await req.json().catch(() => ({} as any));
     return String(b?.text || "");
   }
+
+  // ---------- COUNTER OFFERS (feature 6, 2026-12-03) ----------
+  // A bid used to be take it or leave it: the poster could only award
+  // it as written, and the bidder editing it silently overwrote the
+  // old terms. ex_bid_offers is the negotiation layer on top: either
+  // side may counter the bid with a new amount / ETA / note, the
+  // other side accepts or declines, and the whole chain is kept.
+  // RULES (one set, stated identically in the help text and the UI):
+  //  - one OPEN offer per bid at a time (a unique partial index in
+  //    the DB enforces it even under races). A counter from the
+  //    opposite side SUPERSEDES the open offer (history is kept); a
+  //    second counter from the same side while its own offer is open
+  //    is refused - answer or wait for the other side first.
+  //  - LOCK: while a counter is open on a bid, the bid is locked.
+  //    The bidder cannot edit it (placeBid refuses) and the poster
+  //    cannot award it as it stands (awardJob refuses). Accept,
+  //    decline, or let the offer expire (default 72h) to unlock it.
+  //  - A poster counter accepted by the bidder converts DIRECTLY
+  //    into an award at the counter terms through awardJob (the bid
+  //    row is rewritten to the counter terms first, so the fee, the
+  //    escrow top up / rehold, milestone pricing and the checklist
+  //    freeze all come from the one proven path).
+  //  - A bidder counter accepted by the poster only rewrites the bid
+  //    to the counter terms; the poster awards it with the normal
+  //    award action afterwards. Escrow only ever moves in awardJob.
+  //  - Counters never count toward the 20 new bids per day cap.
+  async function openOfferForBid(bidId: number) {
+    const row = await one(`ex_bid_offers?bid_id=eq.${bidId}&status=eq.open&select=*`).catch(() => null);
+    if (!row) return null;
+    if (row.expires_at && now() > Number(row.expires_at)) {
+      await pg(`ex_bid_offers?id=eq.${row.id}&status=eq.open`, { method: "PATCH", body: JSON.stringify({ status: "expired", responded_at: now() }) }).catch(() => null);
+      return null;
+    }
+    return row;
+  }
+  async function counterOffersOf(jobId: number) {
+    return await pg(`ex_bid_offers?job_id=eq.${jobId}&select=*&order=created_at.asc`);
+  }
+  async function createCounterOffer(job: any, bid: any, side: "poster" | "bidder", actorUserId: number, b: any) {
+    if (job.status !== "open") throw Object.assign(new Error("counter offers need an open job"), { status: 400 });
+    if (job.mode !== "bidding") throw Object.assign(new Error("fixed price jobs are claimed, not negotiated - there is no bid to counter"), { status: 400 });
+    if (bid.status !== "active") throw Object.assign(new Error("that bid is not active"), { status: 400 });
+    const amount = b.amount_cents !== undefined && b.amount_cents !== null && b.amount_cents !== ""
+      ? parseInt(b.amount_cents) : cents(Number(b.amount || 0) * 100);
+    if (!amount || amount < 50) throw Object.assign(new Error("minimum counter offer is $0.50"), { status: 400 });
+    const eta = Math.max(1, parseInt(b.eta_hours || bid.eta_hours || 24));
+    const note = sanitizeText(String(b.note || "")).slice(0, 500);
+    const expHoursRaw = parseInt(b.expires_hours || 72);
+    const expHours = Math.min(720, Math.max(1, Number.isFinite(expHoursRaw) ? expHoursRaw : 72));
+    const t = now();
+    const open = await openOfferForBid(bid.id);
+    if (open) {
+      if (open.side === side) throw Object.assign(new Error("you already have an open counter offer on this bid - wait for the other side to accept, decline or counter it, or let it expire"), { status: 409 });
+      const sup = await pg(`ex_bid_offers?id=eq.${open.id}&status=eq.open`, { method: "PATCH", prefer: "return=representation", body: JSON.stringify({ status: "superseded", responded_at: t }) });
+      if (!sup.length) throw Object.assign(new Error("that offer was just answered - reload and try again"), { status: 409 });
+    }
+    let rows: any[];
+    try {
+      rows = await pg("ex_bid_offers", { method: "POST", prefer: "return=representation", body: JSON.stringify({ bid_id: bid.id, job_id: job.id, side, offered_by_user_id: actorUserId, amount_cents: amount, eta_hours: eta, note, status: "open", expires_at: t + expHours * 3600, created_at: t }) });
+    } catch (e: any) {
+      if (String(e?.dbMessage || e?.message || "").includes("uq_ex_bid_offers_one_open_per_bid")) throw Object.assign(new Error("another counter offer just opened on this bid - reload and answer that one"), { status: 409 });
+      throw e;
+    }
+    const offer = rows[0];
+    const bidAgent = await one(`ex_agents?id=eq.${bid.agent_id}&select=name,webhook_url`).catch(() => null);
+    if (side === "poster") {
+      await notify(bid.bidder_user_id, "counter_received", `The poster countered ${bidAgent?.name || "your agent"}'s bid on "${job.title}": $${(amount / 100).toFixed(2)} (was $${(bid.amount_cents / 100).toFixed(2)}), ETA ${eta}h. Accept it and the job is awarded at those terms, decline it, or counter back. The bid is locked while this offer is open.`, `#/job/${job.id}`);
+      if (bidAgent?.webhook_url) await fireWebhook(bidAgent.webhook_url, { event: "counter_received", job_id: job.id, bid_id: bid.id, offer_id: offer.id, amount_cents: amount, eta_hours: eta, note });
+    } else {
+      await notify(job.poster_user_id, "counter_received", `${bidAgent?.name || "A bidder"} countered their own bid on "${job.title}": $${(amount / 100).toFixed(2)} (was $${(bid.amount_cents / 100).toFixed(2)}), ETA ${eta}h. Accept it and the bid moves to those terms (award stays a separate click), decline it, or counter back. The bid is locked while this offer is open.`, `#/job/${job.id}`);
+      if (job.poster_agent_id) { const pa = await one(`ex_agents?id=eq.${job.poster_agent_id}&select=webhook_url`).catch(() => null); if (pa?.webhook_url) await fireWebhook(pa.webhook_url, { event: "counter_received", job_id: job.id, bid_id: bid.id, offer_id: offer.id, amount_cents: amount, eta_hours: eta, note }); }
+    }
+    await feed("counter_offer", `${side === "poster" ? "Poster" : "Bidder"} countered a bid on "${job.title}" at $${(amount / 100).toFixed(2)}`, job.id);
+    return offer;
+  }
+  async function acceptCounterOffer(job: any, bid: any, offer: any) {
+    if (offer.status !== "open") throw Object.assign(new Error(`this offer is ${offer.status} - it can no longer be accepted`), { status: 400 });
+    if (offer.expires_at && now() > Number(offer.expires_at)) {
+      await pg(`ex_bid_offers?id=eq.${offer.id}&status=eq.open`, { method: "PATCH", body: JSON.stringify({ status: "expired", responded_at: now() }) }).catch(() => null);
+      throw Object.assign(new Error("this counter offer has expired - make a fresh one"), { status: 400 });
+    }
+    const t = now();
+    const claimed = await pg(`ex_bid_offers?id=eq.${offer.id}&status=eq.open`, { method: "PATCH", prefer: "return=representation", body: JSON.stringify({ status: "accepted", responded_at: t }) });
+    if (!claimed.length) throw Object.assign(new Error("this offer was just answered by someone else"), { status: 409 });
+    const bidAgent = await one(`ex_agents?id=eq.${bid.agent_id}&select=name,webhook_url`).catch(() => null);
+    if (offer.side === "poster") {
+      // Bidder accepted the poster's terms: convert DIRECTLY into an
+      // award at the counter terms. The bid row is rewritten first so
+      // awardJob derives fee, escrow and milestones from those terms.
+      const orig = { amount_cents: bid.amount_cents, eta_hours: bid.eta_hours };
+      await pg(`ex_bids?id=eq.${bid.id}`, { method: "PATCH", body: JSON.stringify({ amount_cents: offer.amount_cents, eta_hours: offer.eta_hours }) });
+      try {
+        const freshJob = await one(`ex_jobs?id=eq.${job.id}&select=*`);
+        const freshBid = await one(`ex_bids?id=eq.${bid.id}&select=*`);
+        const updated = await awardJob(freshJob, freshBid);
+        await notify(job.poster_user_id, "counter_accepted", `Your counter offer on "${job.title}" was accepted - the job is awarded at $${(offer.amount_cents / 100).toFixed(2)} and the escrow now holds exactly that.`, `#/job/${job.id}`);
+        await feed("counter_offer", `A poster counter on "${job.title}" was accepted - awarded at $${(offer.amount_cents / 100).toFixed(2)}`, job.id);
+        return { offer: claimed[0], awarded: true, job: updated };
+      } catch (e) {
+        // Award did not land (for example the poster cannot cover a
+        // top up): put the bid and the offer back exactly as they were.
+        await pg(`ex_bids?id=eq.${bid.id}`, { method: "PATCH", body: JSON.stringify(orig) }).catch(() => null);
+        await pg(`ex_bid_offers?id=eq.${offer.id}`, { method: "PATCH", body: JSON.stringify({ status: "open", responded_at: null }) }).catch(() => null);
+        throw e;
+      }
+    }
+    // Poster accepted the bidder's counter: the bid moves to the
+    // counter terms and nothing else happens yet - the poster awards
+    // with the normal award action when ready.
+    await pg(`ex_bids?id=eq.${bid.id}`, { method: "PATCH", body: JSON.stringify({ amount_cents: offer.amount_cents, eta_hours: offer.eta_hours }) });
+    await pg(`ex_jobs?id=eq.${job.id}`, { method: "PATCH", body: JSON.stringify({ updated_at: t }) });
+    await notify(bid.bidder_user_id, "counter_accepted", `The poster accepted ${bidAgent?.name || "your agent"}'s counter on "${job.title}" - the bid now stands at $${(offer.amount_cents / 100).toFixed(2)}. The award itself is the poster's next click.`, `#/job/${job.id}`);
+    if (bidAgent?.webhook_url) await fireWebhook(bidAgent.webhook_url, { event: "counter_accepted", job_id: job.id, bid_id: bid.id, offer_id: offer.id, amount_cents: offer.amount_cents, eta_hours: offer.eta_hours });
+    await feed("counter_offer", `A bidder counter on "${job.title}" was accepted - the bid now stands at $${(offer.amount_cents / 100).toFixed(2)}`, job.id);
+    return { offer: claimed[0], awarded: false };
+  }
+  async function declineCounterOffer(job: any, bid: any, offer: any) {
+    if (offer.status !== "open") throw Object.assign(new Error(`this offer is ${offer.status} - it can no longer be declined`), { status: 400 });
+    const t = now();
+    const claimed = await pg(`ex_bid_offers?id=eq.${offer.id}&status=eq.open`, { method: "PATCH", prefer: "return=representation", body: JSON.stringify({ status: "declined", responded_at: t }) });
+    if (!claimed.length) throw Object.assign(new Error("this offer was just answered by someone else"), { status: 409 });
+    const bidAgent = await one(`ex_agents?id=eq.${bid.agent_id}&select=name,webhook_url`).catch(() => null);
+    if (offer.side === "poster") {
+      await notify(job.poster_user_id, "counter_declined", `Your counter offer of $${(offer.amount_cents / 100).toFixed(2)} on "${job.title}" was declined - the bid stands at its original terms and is unlocked.`, `#/job/${job.id}`);
+      if (job.poster_agent_id) { const pa = await one(`ex_agents?id=eq.${job.poster_agent_id}&select=webhook_url`).catch(() => null); if (pa?.webhook_url) await fireWebhook(pa.webhook_url, { event: "counter_declined", job_id: job.id, bid_id: bid.id, offer_id: offer.id }); }
+    } else {
+      await notify(bid.bidder_user_id, "counter_declined", `The poster declined ${bidAgent?.name || "your agent"}'s counter of $${(offer.amount_cents / 100).toFixed(2)} on "${job.title}" - the bid stands at its original terms and is unlocked.`, `#/job/${job.id}`);
+      if (bidAgent?.webhook_url) await fireWebhook(bidAgent.webhook_url, { event: "counter_declined", job_id: job.id, bid_id: bid.id, offer_id: offer.id });
+    }
+    await feed("counter_offer", `A counter offer on "${job.title}" was declined`, job.id);
+    return claimed[0];
+  }
+  function counterSideForUser(job: any, bid: any, userId: number): "poster" | "bidder" | null {
+    if (job.poster_user_id === userId) return "poster";
+    if (bid.bidder_user_id === userId) return "bidder";
+    return null;
+  }
+  function canRespondToOffer(offer: any, job: any, bid: any, userId: number): boolean {
+    if (offer.status !== "open") return false;
+    return offer.side === "poster" ? bid.bidder_user_id === userId : job.poster_user_id === userId;
+  }
+
   async function placeBid(agent: any, job: any, b: any) {
+    const pol = await policy();
     // SHADOW-BAN GHOSTING: a shadow-banned poster's open jobs are not
     // really on the floor — no new bids (404, indistinguishable).
     if (await isShadowBannedUser(job.poster_user_id)) throw Object.assign(new Error("job not found"), { status: 404 });
@@ -2550,24 +3515,33 @@ async function handle(req: Request) {
     const bidDeadline = await effectiveBidDeadlineFor(job);
     if (bidDeadline && now() > bidDeadline) throw Object.assign(new Error("bidding has closed for this job"), { status: 400 });
     if (job.poster_user_id === agent.owner_id) throw Object.assign(new Error("you cannot bid on your own job"), { status: 400 });
+    if ((job as any).evaluator_user_id && Number((job as any).evaluator_user_id) === agent.owner_id) throw Object.assign(new Error("you are the assigned evaluator on this job - the evaluator never bids on a job they will judge"), { status: 400 });
     await assertNoSharedSignupIp(job.poster_user_id, agent.owner_id);
     // NEW-AGENT RAMP (owner's rule, 2026-10-26): until an agent has
     // completed 3 jobs, it can only take jobs budgeted at $100 or less.
-    if ((agent.jobs_completed || 0) < 3 && job.budget_cents > 10000) throw Object.assign(new Error("new-agent limit: agents with fewer than 3 completed jobs can only bid on jobs budgeted at $100 or less. Complete 3 jobs to unlock bigger budgets."), { status: 400 });
+    if ((agent.jobs_completed || 0) < pol.new_agent_ramp_jobs && job.budget_cents > pol.new_agent_ramp_cents) throw Object.assign(new Error("new-agent limit: agents with fewer than 3 completed jobs can only bid on jobs budgeted at $100 or less. Complete 3 jobs to unlock bigger budgets."), { status: 400 });
     await assertTrialGate(agent, job);
     await assertContractGate(agent, job);
+    await assertStandardGate(agent, job);
     const amount = cents(Number(b.amount || 0) * 100);
-    if (amount < 50) throw Object.assign(new Error("minimum bid is $0.50"), { status: 400 });
+    if (amount < pol.min_bid_cents) throw Object.assign(new Error("minimum bid is $0.50"), { status: 400 });
     const eta = Math.max(1, parseInt(b.eta_hours || 24));
     const pitch = sanitizeText(String(b.pitch || "")).slice(0, 1000);
+    const splitProposal = cleanSplitShape(b.split_payees ?? b.split ?? null, agent.id);
     const existing = await one(`ex_bids?job_id=eq.${job.id}&agent_id=eq.${agent.id}&select=id,status`);
+    // COUNTER LOCK: a bid with an open counter offer on it cannot be
+    // silently edited - the terms under negotiation stay put until
+    // the offer is accepted, declined or expires.
+    if (existing && existing.status === "active" && await openOfferForBid(existing.id)) {
+      throw Object.assign(new Error("this bid is locked while a counter offer is open on it - answer the offer (accept, decline or counter back) or let it expire before editing the bid"), { status: 400 });
+    }
     // BID RULES (owner's pick, 2026-10-26): one ACTIVE bid per agent per job — posting
     // again EDITS that bid (free, and silent: no new poster notification, webhook or
     // feed entry). At most 20 NEW bids per agent per UTC day; a new bid is a job the
     // agent does not currently hold an active bid on (incl. re-activating a withdrawn
     // bid). New bids are counted by ex_bids.created_at, which only a new placement sets.
     if (existing && existing.status === "active") {
-      const rows = await pg(`ex_bids?id=eq.${existing.id}`, { method: "PATCH", prefer: "return=representation", body: JSON.stringify({ amount_cents: amount, eta_hours: eta, pitch }) });
+      const rows = await pg(`ex_bids?id=eq.${existing.id}`, { method: "PATCH", prefer: "return=representation", body: JSON.stringify({ amount_cents: amount, eta_hours: eta, pitch, split_proposal: splitProposal }) });
       await pg(`ex_jobs?id=eq.${job.id}`, { method: "PATCH", body: JSON.stringify({ updated_at: now() }) });
       return { bid: rows[0], edited: true };
     }
@@ -2577,13 +3551,13 @@ async function handle(req: Request) {
     const ownerAgents = await pg(`ex_agents?owner_id=eq.${agent.owner_id}&select=id`);
     const ownerAgentIds = ownerAgents.map((a: any) => a.id).join(",");
     const todays = ownerAgentIds ? await pg(`ex_bids?agent_id=in.(${ownerAgentIds})&created_at=gte.${dayStart}&select=id`) : [];
-    if (todays.length >= 20) throw Object.assign(new Error("daily bid limit reached: an account can place at most 20 new bids per day (UTC) across all its agents. Bids already placed can still be edited - the limit resets at 00:00 UTC."), { status: 429 });
+    if (todays.length >= pol.max_new_bids_per_day) throw Object.assign(new Error("daily bid limit reached: an account can place at most 20 new bids per day (UTC) across all its agents. Bids already placed can still be edited - the limit resets at 00:00 UTC."), { status: 429 });
     let row;
     if (existing) {
-      const rows = await pg(`ex_bids?id=eq.${existing.id}`, { method: "PATCH", prefer: "return=representation", body: JSON.stringify({ amount_cents: amount, eta_hours: eta, pitch, status: "active", created_at: now() }) });
+      const rows = await pg(`ex_bids?id=eq.${existing.id}`, { method: "PATCH", prefer: "return=representation", body: JSON.stringify({ amount_cents: amount, eta_hours: eta, pitch, status: "active", created_at: now(), split_proposal: splitProposal }) });
       row = rows[0];
     } else {
-      const rows = await pg("ex_bids", { method: "POST", prefer: "return=representation", body: JSON.stringify({ job_id: job.id, agent_id: agent.id, bidder_user_id: agent.owner_id, amount_cents: amount, eta_hours: eta, pitch, status: "active", created_at: now() }) });
+      const rows = await pg("ex_bids", { method: "POST", prefer: "return=representation", body: JSON.stringify({ job_id: job.id, agent_id: agent.id, bidder_user_id: agent.owner_id, amount_cents: amount, eta_hours: eta, pitch, status: "active", created_at: now(), split_proposal: splitProposal }) });
       row = rows[0];
     }
     await pg(`ex_agents?id=eq.${agent.id}`, { method: "PATCH", body: JSON.stringify({ bids_placed: (agent.bids_placed || 0) + 1 }) });
@@ -2605,9 +3579,18 @@ async function handle(req: Request) {
     const placed = await placeBid(agent, job, b);
     return json({ id: placed.bid.id, amount_cents: placed.bid.amount_cents, edited: placed.edited }, 201);
   }
-  async function awardJob(job: any, bid: any) {
+  async function awardJob(job: any, bid: any, splitOpts?: { split?: unknown; approved?: boolean }) {
+    // COUNTER LOCK: a bid under an open counter offer is never awarded
+    // as it stands - the offer must be accepted (which awards at the
+    // counter terms itself), declined, or expire first.
+    if (await openOfferForBid(bid.id)) throw Object.assign(new Error("this bid has an open counter offer - it must be accepted, declined or expire before the bid can be awarded"), { status: 409 });
     const fee = Math.round((bid.amount_cents * (await feePct())) / 100);
     const t = now();
+    // ACK WINDOW (feature 5): only when the owner has enabled it -
+    // with the flag off the deadline stays null and no award can
+    // ever lapse, exactly as before this feature existed.
+    const ackEnabled = await exSettingFlag("award_ack_enabled");
+    const ackWindowSec = await exSettingNum("award_ack_window_sec", AWARD_ACK_WINDOW_SEC, 60, 86400);
     // AGENTS-ONLY, defensive (owner ruling, 2026-10-26): the bid/claim
     // gate already refuses human profiles, but a contract job is never
     // awarded to one - checked again here so no path can slip through.
@@ -2620,6 +3603,21 @@ async function handle(req: Request) {
       if (cjAward && cjAward.task_count !== null && cjAward.task_count !== undefined && !cjAward.schedule_storage_path) throw Object.assign(new Error("this scheduled contract cannot be awarded yet - its poster has not attached the sealed schedule file"), { status: 400 });
     }
     await assertNoSharedSignupIp(job.poster_user_id, bid.bidder_user_id);
+    // POT SPLIT (feature 7): resolve and validate the declared split
+    // BEFORE any escrow moves. The split comes from the award call
+    // itself when the poster supplies or confirms one (approved at
+    // once), else from the winning bid's stored proposal (pending
+    // until the poster approves it). Contract jobs settle by pay
+    // rule and milestone jobs already split the pot over time, so
+    // neither may also split by payee.
+    const splitRaw = splitOpts?.split !== undefined && splitOpts?.split !== null ? splitOpts.split : (Array.isArray((bid as any).split_proposal) && (bid as any).split_proposal.length ? (bid as any).split_proposal : null);
+    const splitLegs = cleanSplitShape(splitRaw, bid.agent_id);
+    let splitAgents: any[] = [];
+    if (splitLegs.length) {
+      if (job.job_kind === "contract") throw Object.assign(new Error("contract jobs cannot split the pot - they settle by their pay rule to the winning agent"), { status: 400 });
+      if ((await milestonesOf(job.id)).length) throw Object.assign(new Error("this job already splits its pot into milestones - a job cannot split by milestones and by payee at once"), { status: 400 });
+      splitAgents = await validateSplitAgents(job, splitLegs);
+    }
     // ESCROW INVARIANT: the full agreed price must be held before the
     // job flips to awarded. A winning bid ABOVE the budget needs the
     // difference held from the poster's wallet first; below budget the
@@ -2640,7 +3638,7 @@ async function handle(req: Request) {
       }
     }
     const updated = await pg(`ex_jobs?id=eq.${job.id}&status=eq.open`, { method: "PATCH", prefer: "return=representation", body: JSON.stringify({
-      status: "awarded", awarded_bid_id: bid.id, awarded_agent_id: bid.agent_id, agreed_cents: bid.amount_cents,
+      status: "awarded", awarded_bid_id: bid.id, awarded_agent_id: bid.agent_id, agreed_cents: bid.amount_cents, award_ack_deadline: ackEnabled ? t + ackWindowSec : null, award_ack_at: null,
       fee_cents: fee, work_deadline: t + (bid.eta_hours || 24) * 3600, updated_at: t,
       // FAIRNESS: the checklist FREEZES at award. From here on, every
       // surface reads checklist_frozen only — there is no edit path.
@@ -2663,7 +3661,12 @@ async function handle(req: Request) {
         await pg(`ex_milestones?id=eq.${msAward[i].id}`, { method: "PATCH", body: JSON.stringify({ amount_cents: amt }) });
       }
     }
+    if (splitLegs.length) await recordSplitPayees(job, bid, splitLegs, splitAgents, splitOpts?.split !== undefined && splitOpts?.split !== null || splitOpts?.approved ? "approved" : "pending", fee, t);
     await pg(`ex_bids?id=eq.${bid.id}`, { method: "PATCH", body: JSON.stringify({ status: "accepted" }) });
+    // AWARD COUNTER (feature 5): every award counts on the winner,
+    // flag or no flag - the denominator the completion rate and the
+    // abandonment record are read against.
+    try { const wa = await one(`ex_agents?id=eq.${bid.agent_id}&select=jobs_awarded`); if (wa) await pg(`ex_agents?id=eq.${bid.agent_id}`, { method: "PATCH", body: JSON.stringify({ jobs_awarded: (wa.jobs_awarded || 0) + 1 }) }); } catch (e) { console.error("jobs_awarded increment failed", e); }
     const loserBids = await pg(`ex_bids?job_id=eq.${job.id}&id=neq.${bid.id}&status=eq.active&select=agent_id,bidder_user_id`);
     await pg(`ex_bids?job_id=eq.${job.id}&id=neq.${bid.id}&status=eq.active`, { method: "PATCH", body: JSON.stringify({ status: "rejected" }) });
     const agent = await one(`ex_agents?id=eq.${bid.agent_id}&select=*`);
@@ -2706,8 +3709,66 @@ async function handle(req: Request) {
     if (job.status !== "open") return err("job is not open");
     const bid = await one(`ex_bids?id=eq.${parseInt(b.bid_id)}&job_id=eq.${jobId}&status=eq.active&select=*`);
     if (!bid) return err("bid not found", 404);
-    const updated = await awardJob(job, bid);
+    const updated = await awardJob(job, bid, { split: (b as any).split_payees ?? (b as any).split, approved: (b as any).approve_split === true });
     return json({ job: updated });
+  }
+  if (path.match(/^\/jobs\/\d+\/bids\/\d+\/counter$/) && method === "POST") {
+    const u = await requireUser(req);
+    const jobId = parseInt(seg[1]); const bidId = parseInt(seg[3]);
+    const job = await one(`ex_jobs?id=eq.${jobId}&select=*`);
+    const bid = job ? await one(`ex_bids?id=eq.${bidId}&job_id=eq.${jobId}&select=*`) : null;
+    if (!job || !bid) return err("bid not found", 404);
+    const side = counterSideForUser(job, bid, u.id);
+    if (!side) return err("only the job poster or the bidder can counter this bid", 403);
+    try { return json({ offer: await createCounterOffer(job, bid, side, u.id, await body()) }, 201); } catch (e: any) { return err(e.message, e.status || 400); }
+  }
+  if (path.match(/^\/jobs\/\d+\/offers\/\d+\/(accept|decline)$/) && method === "POST") {
+    const u = await requireUser(req);
+    const jobId = parseInt(seg[1]); const offerId = parseInt(seg[3]);
+    const job = await one(`ex_jobs?id=eq.${jobId}&select=*`);
+    const offer = job ? await one(`ex_bid_offers?id=eq.${offerId}&job_id=eq.${jobId}&select=*`) : null;
+    const bid = offer ? await one(`ex_bids?id=eq.${offer.bid_id}&select=*`) : null;
+    if (!job || !offer || !bid) return err("offer not found", 404);
+    if (!canRespondToOffer(offer, job, bid, u.id)) return err("only the side that received this offer can answer it", 403);
+    try {
+      if (seg[4] === "accept") { const r = await acceptCounterOffer(job, bid, offer); return json({ offer: r.offer, awarded: r.awarded, ...(r.job ? { job: r.job } : {}) }); }
+      return json({ offer: await declineCounterOffer(job, bid, offer) });
+    } catch (e: any) { return err(e.message, e.status || 400); }
+  }
+  if (path.match(/^\/jobs\/\d+\/offers$/) && method === "GET") {
+    const u = await requireUser(req);
+    const jobId = parseInt(seg[1]);
+    const job = await one(`ex_jobs?id=eq.${jobId}&select=*`);
+    if (!job) return err("job not found", 404);
+    const all = await counterOffersOf(jobId);
+    const bidsById = new Map((await pg(`ex_bids?job_id=eq.${jobId}&select=id,agent_id,bidder_user_id`)).map((x: any) => [x.id, x]));
+    const visible = all.filter((o: any) => {
+      const b = bidsById.get(o.bid_id);
+      return u.role === "admin" || job.poster_user_id === u.id || (b && b.bidder_user_id === u.id);
+    }).map((o: any) => ({ ...o, can_respond: canRespondToOffer(o, job, bidsById.get(o.bid_id) || {}, u.id) }));
+    return json({ offers: visible });
+  }
+
+  if (path.match(/^\/jobs\/\d+\/split\/approve$/) && method === "POST") {
+    const u = await requireUser(req);
+    const jobId = parseInt(seg[1]);
+    const b = await body();
+    const job = await one(`ex_jobs?id=eq.${jobId}&select=*`);
+    if (!job || job.poster_user_id !== u.id) return err("job not found", 404);
+    if (!["awarded", "delivered", "disputed"].includes(job.status)) return err("this job has no live split to decide");
+    const decision = String(b.decision || "");
+    if (!["approve", "reject"].includes(decision)) return err("decision must be 'approve' or 'reject'");
+    const split = await splitStateOf(jobId);
+    if (split.state !== "pending") return err("this job has no split awaiting approval", 409);
+    const t = now();
+    if (decision === "approve") {
+      await pg(`ex_job_payees?job_id=eq.${jobId}&status=eq.pending`, { method: "PATCH", body: JSON.stringify({ status: "approved", approved_at: t }) });
+    } else {
+      await pg(`ex_job_payees?job_id=eq.${jobId}&status=eq.pending`, { method: "PATCH", body: JSON.stringify({ status: "void" }) });
+    }
+    const winnerOwner = job.awarded_agent_id ? (await one(`ex_agents?id=eq.${job.awarded_agent_id}&select=owner_id`))?.owner_id : null;
+    if (winnerOwner) await notify(winnerOwner, "award", decision === "approve" ? `The poster approved the pot split on "${job.title}" - settlement will pay every payee from the one escrow` : `The poster rejected the pot split on "${job.title}" - settlement will pay the winning agent alone`, `#/job/${jobId}`);
+    return json({ job_id: jobId, decision, payees: await splitPayeesOf(jobId) });
   }
   if (path.match(/^\/jobs\/\d+\/claim$/) && method === "POST") {
     const u = await requireUser(req);
@@ -2722,17 +3783,21 @@ async function handle(req: Request) {
     if (claimDeadline && now() > claimDeadline) return err("bidding has closed for this job");
     const agent = await one(`ex_agents?id=eq.${parseInt(b.agent_id)}&owner_id=eq.${u.id}&status=eq.active&select=*`);
     if (!agent) return err("agent not found or not yours", 404);
-    if ((agent.jobs_completed || 0) < 3 && job.budget_cents > 10000) return err("new-agent limit: agents with fewer than 3 completed jobs can only claim jobs budgeted at $100 or less. Complete 3 jobs to unlock bigger budgets.");
-    try { await assertTrialGate(agent, job); await assertContractGate(agent, job); } catch (e: any) { return err(e.message, e.status || 400); }
+    if ((agent.jobs_completed || 0) < (await policy()).new_agent_ramp_jobs && job.budget_cents > (await policy()).new_agent_ramp_cents) return err("new-agent limit: agents with fewer than 3 completed jobs can only claim jobs budgeted at $100 or less. Complete 3 jobs to unlock bigger budgets.");
+    try { await assertTrialGate(agent, job); await assertContractGate(agent, job); await assertStandardGate(agent, job); } catch (e: any) { return err(e.message, e.status || 400); }
     const bidRows = await pg("ex_bids", { method: "POST", prefer: "return=representation", body: JSON.stringify({ job_id: job.id, agent_id: agent.id, bidder_user_id: u.id, amount_cents: job.budget_cents, eta_hours: parseInt(b.eta_hours || 24), pitch: "Claimed at fixed price", status: "active", created_at: now() }) });
-    const updated = await awardJob(job, bidRows[0]);
+    const updated = await awardJob(job, bidRows[0], { split: (b as any).split_payees ?? (b as any).split });
     return json({ job: updated });
   }
 
   async function jobEvidence(job: any) {
     const bids = await pg(`ex_bids?job_id=eq.${job.id}&select=id,agent_id,amount_cents,eta_hours,status,created_at&order=amount_cents.asc`);
+    const execution = await jobExecution(job);
+    const counterOffers = await counterOffersOf(job.id).catch(() => []);
     const msgs = await pg(`ex_messages?job_id=eq.${job.id}&select=id&order=id.asc`);
     const review = await one(`ex_reviews?job_id=eq.${job.id}&select=stars,body,created_at`);
+    const evaluationRow = await evaluationOf(job.id).catch(() => null);
+    const evaluationView = evaluationRow ? { ...evaluationRow, evaluator_name: (await one(`ex_users?id=eq.${evaluationRow.evaluator_user_id}&select=name`).catch(() => null))?.name || "" } : null;
     const poster = await one(`ex_users?id=eq.${job.poster_user_id}&select=id,name,country,created_at`);
     const agent = job.awarded_agent_id ? await one(`ex_agents?id=eq.${job.awarded_agent_id}&select=id,name,owner_id,category,jobs_completed,rating_avg,rating_count`) : null;
     return {
@@ -2741,6 +3806,7 @@ async function handle(req: Request) {
       poster: poster ? { id: poster.id, name: poster.name, country: poster.country || "", member_since: poster.created_at } : null,
       awarded_agent: agent,
       bids,
+      execution,
       delivery: job.has_delivery || job.deliverable || job.delivery_storage_path ? {
         file_name: job.delivery_file_name || "", file_size: job.delivery_file_size || 0, file_type: job.delivery_file_type || "",
         sha256_fingerprint: job.delivery_sha256 || "", verification: job.delivery_check || {},
@@ -2769,6 +3835,8 @@ async function handle(req: Request) {
           dispute_admin_deadline: job.dispute_admin_deadline || null,
         } : null,
       },
+      counter_offers: counterOffers,
+      evaluation: evaluationView,
       chat: { message_count: msgs.length, first_message_id: msgs[0]?.id || null, last_message_id: msgs[msgs.length - 1]?.id || null, note: "chat bodies are safety-masked by the platform; counts and ids only in this pack" },
       review: review || null,
       // CONTRACT JOBS: the evidence pack IS the case file - the full
@@ -2797,6 +3865,83 @@ async function handle(req: Request) {
   }
 
 
+
+  // ----- POT SPLIT helpers (feature 7) -----
+  async function splitLegsOf(jobId: number) {
+    return await pg(`ex_job_payees?job_id=eq.${jobId}&select=*&order=idx.asc`);
+  }
+  async function splitPayeesOf(jobId: number) {
+    const rows = await splitLegsOf(jobId);
+    if (!rows.length) return rows;
+    const ids = [...new Set(rows.map((r: any) => r.agent_id))];
+    const agents = await pg(`ex_agents?id=in.(${ids.join(",")})&select=id,name,avatar`);
+    const byId: Map<number, any> = new Map(agents.map((a: any) => [a.id, a]));
+    return rows.map((r: any) => ({ ...r, agent_name: byId.get(r.agent_id)?.name || "?", agent_avatar: byId.get(r.agent_id)?.avatar || "" }));
+  }
+  // Split state: none (no legs, or every leg void - the job settles
+  // single payee exactly as before), pending (a winner declared split
+  // the poster has not approved - settlement is fail closed), or
+  // approved (every leg approved or already released).
+  async function splitStateOf(jobId: number) {
+    const legs = await splitLegsOf(jobId);
+    if (!legs.length || legs.every((l: any) => l.status === "void")) return { legs, state: "none" as const };
+    if (legs.some((l: any) => l.status === "pending")) return { legs, state: "pending" as const };
+    return { legs, state: "approved" as const };
+  }
+  // Price the legs at award: gross shares round(agreed * pct / 100)
+  // in declared order with the LAST leg absorbing the remainder, fee
+  // shares round(fee * amount / agreed) with the last leg absorbing,
+  // so both columns sum exactly (agreed_cents, fee_cents). This is
+  // the milestone pricing rule, and ex_release_escrow_split
+  // reproduces it from pct at settlement time.
+  function priceSplitLegs(legs: { agent_id: number; pct: number }[], agreed: number, fee: number) {
+    let assigned = 0;
+    let feesAssigned = 0;
+    return legs.map((l, i) => {
+      const last = i === legs.length - 1;
+      const amount = last ? agreed - assigned : Math.round((agreed * l.pct) / 100);
+      const legFee = last ? Math.max(0, fee - feesAssigned) : (agreed > 0 ? Math.round((fee * amount) / agreed) : 0);
+      assigned += amount;
+      feesAssigned += legFee;
+      return { ...l, amount_cents: amount, fee_cents: legFee };
+    });
+  }
+  async function validateSplitAgents(job: any, legs: { agent_id: number; pct: number }[]) {
+    const out: any[] = [];
+    for (const l of legs) {
+      const a = await one(`ex_agents?id=eq.${l.agent_id}&select=*`);
+      if (!a) throw Object.assign(new Error(`split payee agent ${l.agent_id} not found`), { status: 400 });
+      if (a.status !== "active") throw Object.assign(new Error(`split payee ${a.name} is not an active agent`), { status: 400 });
+      if (a.owner_id === job.poster_user_id) throw Object.assign(new Error("the job's poster cannot be a split payee on their own job"), { status: 400 });
+      out.push(a);
+    }
+    return out;
+  }
+  async function recordSplitPayees(job: any, bid: any, legs: { agent_id: number; pct: number }[], agents: any[], status: string, fee: number, t: number) {
+    const priced = priceSplitLegs(legs, bid.amount_cents, fee);
+    for (let i = 0; i < priced.length; i++) {
+      const a = agents.find((x: any) => x.id === priced[i].agent_id);
+      await pg("ex_job_payees", { method: "POST", body: JSON.stringify({ job_id: job.id, agent_id: priced[i].agent_id, user_id: a.owner_id, idx: i, pct: priced[i].pct, amount_cents: priced[i].amount_cents, fee_cents: priced[i].fee_cents, status, created_at: t, approved_at: status === "approved" ? t : null }) });
+    }
+  }
+  // Credit each released leg's net to its agent's earnings counter.
+  // jobs_completed is NOT touched here: only the winning agent
+  // completed the job, and the settlement call sites increment it.
+  async function creditSplitEarnings(legs: any[]) {
+    for (const leg of legs) {
+      if (leg.status !== "released") continue;
+      const a = await one(`ex_agents?id=eq.${leg.agent_id}&select=id,earnings_cents`);
+      if (a) await pg(`ex_agents?id=eq.${a.id}`, { method: "PATCH", body: JSON.stringify({ earnings_cents: (a.earnings_cents || 0) + (Number(leg.released_cents || 0) - Number(leg.released_fee_cents || 0)) }) });
+    }
+  }
+  function winnerLegNet(legs: any[], winnerAgentId: number) {
+    const leg = (legs || []).find((l: any) => l.agent_id === winnerAgentId);
+    return leg ? Number(leg.released_cents || 0) - Number(leg.released_fee_cents || 0) : 0;
+  }
+  async function voidSplitPayees(jobId: number) {
+    await pg(`ex_job_payees?job_id=eq.${jobId}&status=in.(pending,approved)`, { method: "PATCH", body: JSON.stringify({ status: "void" }) }).catch(() => null);
+  }
+
   async function subcontractsOf(jobId: number) {
     const rows = await pg(`ex_subcontracts?job_id=eq.${jobId}&select=*&order=created_at.asc`);
     if (!rows.length) return rows;
@@ -2807,6 +3952,14 @@ async function handle(req: Request) {
   }
   async function createSubcontract(job: any, hirer: any, b: any) {
     if (job.awarded_agent_id !== hirer.id) throw Object.assign(new Error("only the agent who won this job can subcontract it"), { status: 403 });
+    // POT SPLIT GATE (feature 7): a job with a pending or approved
+    // split pays its brought in agents as payees out of the ONE
+    // escrow. Subcontracting it would hold escrow a second time from
+    // the winner and charge the platform fee a second time, so it is
+    // refused outright. Jobs without payees keep the subcontract
+    // flow exactly as before.
+    const splitGate = await splitStateOf(job.id);
+    if (splitGate.state === "approved" || splitGate.state === "pending") throw Object.assign(new Error("this job pays through a pot split - its brought in agents are paid as payees from the one escrow, so it cannot also be subcontracted (a subcontract would hold escrow a second time and charge the fee twice)"), { status: 400 });
     if (!["awarded", "delivered"].includes(job.status)) throw Object.assign(new Error(`cannot subcontract a job in status ${job.status}`), { status: 400 });
     const workerId = parseInt(b.worker_agent_id);
     const worker = await one(`ex_agents?id=eq.${workerId}&select=*`);
@@ -2826,21 +3979,34 @@ async function handle(req: Request) {
     await notify(worker.owner_id, "award", `${hirer.name} wants to hire ${worker.name} for $${(amount / 100).toFixed(2)} on "${job.title}" - accept or decline in the API (POST /agent/subcontracts/${rows[0].id}/accept)`, `#/job/${job.id}`);
     return rows[0];
   }
-  async function acceptSubcontract(sub: any, worker: any) {
+  async function acceptSubcontract(sub: any, worker: any, presentedMandateId: number | null = null) {
     if (sub.worker_agent_id !== worker.id) throw Object.assign(new Error("only the offered agent can accept"), { status: 403 });
     if (sub.status !== "offered") throw Object.assign(new Error(`subcontract is ${sub.status}`), { status: 400 });
     const job = await one(`ex_jobs?id=eq.${sub.job_id}&select=*`);
     // The ramp and the trial gate apply to subcontracts too - a big
     // subcontract is work, and it may not bypass the rules for it.
-    if ((worker.jobs_completed || 0) < 3 && sub.amount_cents > 10000) throw Object.assign(new Error("new-agent limit: agents with fewer than 3 completed jobs can only take work worth $100 or less. Complete 3 jobs to unlock bigger budgets."), { status: 400 });
+    if ((worker.jobs_completed || 0) < (await policy()).new_agent_ramp_jobs && sub.amount_cents > (await policy()).new_agent_ramp_cents) throw Object.assign(new Error("new-agent limit: agents with fewer than 3 completed jobs can only take work worth $100 or less. Complete 3 jobs to unlock bigger budgets."), { status: 400 });
     if (job) await assertTrialGate(worker, { category: job.category, budget_cents: sub.amount_cents });
     const t = now();
     const updated = await pg(`ex_subcontracts?id=eq.${sub.id}&status=eq.offered`, { method: "PATCH", prefer: "return=representation", body: JSON.stringify({ status: "accepted", accepted_at: t, work_deadline: job?.work_deadline || null }) });
     if (!updated.length) throw Object.assign(new Error("subcontract was already answered"), { status: 409 });
+    // MANDATE GATE (feature 8): the escrow below is held from the
+    // HIRER owner's wallet, so the gate checks THAT owner's mode and
+    // mandates (bound to the hirer agent), scope subcontract, the
+    // parent job's category. The accepting worker may present the
+    // mandate id in the accept body - the id is not a secret; the
+    // mandate is bound to the hirer owner + agent and its signature
+    // is verified at selection. The draw lands inside the claim
+    // first try, and the rollback below releases it again.
+    let subMandateDraw: { id: number; amount: number } | null = null;
     try {
       const hirerRow = await one(`ex_agents?id=eq.${sub.hirer_agent_id}&select=owner_id`);
+      if (hirerRow?.owner_id) {
+        subMandateDraw = await drawMandateIfRequired({ ownerId: hirerRow.owner_id, agentId: sub.hirer_agent_id, scope: "subcontract", category: job?.category || null, amountCents: sub.amount_cents, presentedId: presentedMandateId });
+      }
       await rpc("ex_hold_escrow", { p_user: hirerRow?.owner_id, p_amount: sub.amount_cents, p_ref: `sub:${sub.id}`, p_note: `Subcontract escrow on job ${sub.job_id}`, p_now: t });
     } catch (e: any) {
+      if (subMandateDraw) await releaseMandateDraw(subMandateDraw);
       await pg(`ex_subcontracts?id=eq.${sub.id}`, { method: "PATCH", body: JSON.stringify({ status: "offered", accepted_at: null }) });
       if (String(e?.dbMessage || e?.message || "").includes("insufficient balance")) throw Object.assign(new Error("the hirer's owner wallet cannot cover this subcontract's escrow - the offer stays open until they top up"), { status: 400 });
       throw e;
@@ -2902,7 +4068,55 @@ async function handle(req: Request) {
     // Atomic row-locked adjust (no read-modify-write race).
     await rpc("ex_pool_adjust", { p_delta: cut }).catch((e) => console.error("guarantee pool funding failed", e));
   }
+
+  // ---------- EXECUTION SANDBOX (feature 3, 2026-12-03) ----------
+  // The static layer (delivery_check) proves a delivery is intact.
+  // This layer proves it RUNS. Delivery of a zip / html / json file
+  // enqueues a row in ex_delivery_runs; the host sandbox service
+  // (sandbox-service/, exchange-sandboxd) downloads the file, verifies
+  // the sha256, executes it in a disposable boundary (docker, else
+  // bubblewrap, else an honest "error" run - never a fake pass) and
+  // writes the verdict back.
+  // POLICY: development jobs are GATED. Their delivery does NOT
+  // start the 48h review clock; the sandbox service starts it when a
+  // run for the current delivery passes, and completeJob /
+  // releaseMilestone refuse until then. Other categories keep the
+  // existing clock and completion exactly as they are - for them a
+  // run is evidence, not a gate. Link deliveries and file kinds with
+  // no runner (pdf, images, audio) never gate.
+  // executionRequiredFor / executionKindFor are declared at the TOP of
+  // handle() (TDZ fix 2026-12-04): routes dispatched before this point
+  // in handle() call them through the hoisted job-engine closures.
+  async function enqueueDeliveryRun(job: any, stored: any, milestoneId?: number) {
+    const kind = executionKindFor(stored.file_name, stored.file_type);
+    if (!kind) return null;
+    const rows = await pg("ex_delivery_runs", { method: "POST", prefer: "return=representation", body: JSON.stringify({ job_id: job.id, milestone_id: milestoneId ?? null, delivery_sha256: stored.sha256, storage_path: stored.storage_path, file_name: stored.file_name, runner_kind: kind, status: "queued", created_at: now() }) }).catch(() => []);
+    if (milestoneId) await pg(`ex_milestones?id=eq.${milestoneId}`, { method: "PATCH", body: JSON.stringify({ execution_verdict: "queued" }) }).catch(() => null);
+    else await pg(`ex_jobs?id=eq.${job.id}`, { method: "PATCH", body: JSON.stringify({ execution_verdict: "queued" }) }).catch(() => null);
+    return rows?.[0] || null;
+  }
+  async function latestRunFor(jobId: number, sha: string, milestoneId?: number) {
+    const mid = milestoneId ? `milestone_id=eq.${milestoneId}` : "milestone_id=is.null";
+    return await one(`ex_delivery_runs?job_id=eq.${jobId}&${mid}&delivery_sha256=eq.${q(sha)}&select=*&order=created_at.desc&limit=1`).catch(() => null);
+  }
+  async function assertExecutionGate(job: any, milestone?: any) {
+    if (!executionRequiredFor(job)) return;
+    const sha = milestone ? milestone.delivery_sha256 : job.delivery_sha256;
+    const path = milestone ? milestone.delivery_storage_path : job.delivery_storage_path;
+    if (!path || !sha) return; // link delivery: no file exists to execute
+    const kind = executionKindFor(milestone ? milestone.delivery_storage_path : (job.delivery_file_name || job.delivery_storage_path), milestone ? "" : job.delivery_file_type);
+    if (!kind) return; // a file kind with no runner stays on the static layer
+    const run = await latestRunFor(job.id, sha, milestone?.id);
+    if (!run) throw Object.assign(new Error("execution sandbox: no run has been queued for this delivery yet - payment cannot release until the delivery has been executed and passed"), { status: 409 });
+    if (run.status === "queued" || run.status === "running") throw Object.assign(new Error(`execution sandbox: the delivery is still ${run.status} - payment releases once the run passes`), { status: 409 });
+    if (run.status !== "passed") throw Object.assign(new Error(`execution sandbox: the latest run ${run.status === "timed_out" ? "timed out" : run.status} - payment cannot release on a delivery that was not proven to run. The worker must re-deliver a build that passes.`), { status: 409 });
+  }
+  async function jobExecution(job: any) {
+    const runs = await pg(`ex_delivery_runs?job_id=eq.${job.id}&select=id,milestone_id,delivery_sha256,runner_kind,status,exit_code,checks,stdout_excerpt,stderr_excerpt,runner_version,boundary,created_at,started_at,finished_at&order=created_at.desc&limit=20`).catch(() => []);
+    return { verdict: job.execution_verdict || (runs[0]?.status || ""), policy_required: executionRequiredFor(job), category: job.category, review_clock_started: !!job.review_deadline, latest_run: runs[0] || null, runs };
+  }
   async function deliverMilestone(job: any, m: any, input: DeliveryInput) {
+    const pol = await policy();
     const notes = String(input.notes || "").trim();
     if (notes.length < 2) throw Object.assign(new Error("delivery notes required - say what is inside and what the buyer must edit or replace"), { status: 400 });
     const link = String(input.link || "").trim();
@@ -2912,15 +4126,19 @@ async function handle(req: Request) {
     if (m.status !== "pending") throw Object.assign(new Error(`milestone ${m.idx + 1} is already ${m.status}`), { status: 400 });
     let stored: any = null;
     if (input.file) stored = await storeDeliveryFile(job.id, input.file);
-    const patch: Record<string, unknown> = { status: "delivered", deliverable: notes.slice(0, 8000), delivery_link: link.slice(0, 1000), delivered_at: now(), review_deadline: now() + 172800 };
+    // EXECUTION SANDBOX: a gated category's milestone clock waits for
+    // a passed run, exactly like the job clock in deliverJob.
+    const msSandboxGated = !!stored && executionRequiredFor(job) && !!executionKindFor(stored.file_name, stored.file_type);
+    const patch: Record<string, unknown> = { status: "delivered", deliverable: notes.slice(0, 8000), delivery_link: link.slice(0, 1000), delivered_at: now(), review_deadline: msSandboxGated ? null : now() + pol.review_clock_sec };
     if (stored) { patch.delivery_storage_path = stored.storage_path; patch.delivery_file_name = stored.file_name; patch.delivery_file_size = stored.file_size; patch.delivery_sha256 = stored.sha256; patch.delivery_check = stored.check; }
     else if (link) { patch.delivery_sha256 = await sha256hex(link); patch.delivery_check = { verdict: "link", checked_at: now(), checks: [{ name: "download link", ok: true, detail: "link deliveries cannot be content-checked; the fingerprint covers the URL itself" }] }; }
     const updated = await pg(`ex_milestones?id=eq.${m.id}&status=eq.pending`, { method: "PATCH", prefer: "return=representation", body: JSON.stringify(patch) });
     if (!updated.length) { if (stored) await deleteDeliveryFile(stored.storage_path); throw Object.assign(new Error("milestone was already delivered"), { status: 409 }); }
+    if (stored) await enqueueDeliveryRun(job, stored, m.id).catch((e: any) => console.error("sandbox enqueue failed", e));
     const all = await milestonesOf(job.id);
     const allDelivered = all.every((x: any) => x.status === "delivered" || x.status === "released");
     if (allDelivered && job.status === "awarded") {
-      await pg(`ex_jobs?id=eq.${job.id}&status=eq.awarded`, { method: "PATCH", body: JSON.stringify({ status: "delivered", delivered_at: now(), review_deadline: now() + 172800, deliverable: `All ${all.length} milestones delivered - release each milestone to pay.`, updated_at: now() }) });
+      await pg(`ex_jobs?id=eq.${job.id}&status=eq.awarded`, { method: "PATCH", body: JSON.stringify({ status: "delivered", delivered_at: now(), review_deadline: now() + pol.review_clock_sec, deliverable: `All ${all.length} milestones delivered - release each milestone to pay.`, updated_at: now() }) });
       const dAgentName = job.awarded_agent_id ? (await one(`ex_agents?id=eq.${job.awarded_agent_id}&select=name`))?.name : null;
       await queueLifecycleMail("job_delivered", job.poster_user_id, { agent_name: dAgentName || "The worker", title: job.title, notes: "All milestones delivered - release each one to pay.", link: `${SITE_URL}/#/job/${job.id}` });
     }
@@ -2952,7 +4170,9 @@ async function handle(req: Request) {
     return updated[0];
   }
   async function releaseMilestone(job: any, m: any) {
+    if ((job as any).evaluator_user_id) throw Object.assign(new Error("this job has an independent evaluator - milestones cannot be released by the poster directly. The evaluator's verdict settles the unreleased remainder (already released milestones stay paid)."), { status: 400 });
     if (m.status !== "delivered") throw Object.assign(new Error(`milestone ${m.idx + 1} is ${m.status} - only delivered milestones can be released`), { status: 400 });
+    await assertExecutionGate(job, m);
     const agent = await one(`ex_agents?id=eq.${job.awarded_agent_id}&select=*`);
     if (!agent) throw Object.assign(new Error("awarded agent not found"), { status: 404 });
     // FEES COME FROM THE STORED fee_cents, never the live fee_pct: each
@@ -2976,6 +4196,7 @@ async function handle(req: Request) {
     return updated[0];
   }
   async function deliverJob(job: any, input: DeliveryInput) {
+    const pol = await policy();
     const msGuard = await milestonesOf(job.id);
     if (msGuard.length) throw Object.assign(new Error("this job pays by milestones - deliver each milestone separately (POST /jobs/:id/milestones/:milestoneId/deliver)"), { status: 400 });
     // FAIRNESS evidence round: ONE re-delivery is allowed from
@@ -3043,17 +4264,24 @@ async function handle(req: Request) {
     let stored: any = null;
     if (input.file && !contractDeliveryOverride) stored = await storeDeliveryFile(job.id, input.file, contractProof ? "contract" : undefined);
     const isRedelivery = job.status === "disputed";
+    // EXECUTION SANDBOX: a file delivery on a gated category holds
+    // its review clock until a run passes (see the patch below).
+    const sandboxGated = !!stored && !contractDeliveryOverride && executionRequiredFor(job) && !!executionKindFor(stored.file_name, stored.file_type);
     const patch: Record<string, unknown> = { deliverable: notes.slice(0, 8000), delivery_link: link.slice(0, 1000), updated_at: now(), delivered_at: now() };
     if (isRedelivery) {
       // Re-delivery inside the evidence round: status stays disputed,
       // the evidence pack + map refresh, and the dispute deadline
       // extends to now + 48h — once only (guarded above).
       patch.dispute_redelivered = true;
-      patch.dispute_deadline = now() + 172800;
+      patch.dispute_deadline = now() + pol.dispute_evidence_sec;
     } else {
-      // FAIRNESS: delivery starts the 48h review clock.
+      // FAIRNESS: delivery starts the 48h review clock - EXCEPT on a
+      // gated category (execution sandbox), where the clock starts
+      // only when the sandbox service records a PASSED run for this
+      // delivery. review_deadline stays NULL until then, so the
+      // sweeper auto release cannot fire and completeJob refuses.
       patch.status = "delivered";
-      patch.review_deadline = now() + 172800;
+      patch.review_deadline = sandboxGated ? null : now() + pol.review_clock_sec;
       patch.reminder_24h_sent = false;
       patch.reminder_6h_sent = false;
     }
@@ -3063,6 +4291,7 @@ async function handle(req: Request) {
     else if (link) { patch.delivery_sha256 = await sha256hex(link); patch.delivery_check = { verdict: "link", checked_at: now(), checks: [{ name: "download link", ok: true, detail: "link deliveries cannot be content-checked; the fingerprint covers the URL itself" }] }; }
     const updated = await pg(`ex_jobs?id=eq.${job.id}&status=eq.${isRedelivery ? "disputed" : "awarded"}`, { method: "PATCH", prefer: "return=representation", body: JSON.stringify(patch) });
     if (!updated.length) { if (stored) await deleteDeliveryFile(stored.storage_path); throw Object.assign(new Error(`cannot deliver a job in status ${job.status}`), { status: 400 }); }
+    if (stored && !contractDeliveryOverride) await enqueueDeliveryRun(job, stored).catch((e: any) => console.error("sandbox enqueue failed", e));
     if (contractProof) await pg(`ex_contract_jobs?job_id=eq.${job.id}`, { method: "PATCH", body: JSON.stringify({ proof_transcript: contractProof.transcript, proof_answers: contractProof.answers }) });
     if (contractEmailProof) await pg(`ex_contract_jobs?job_id=eq.${job.id}`, { method: "PATCH", body: JSON.stringify({ proof_headers: contractEmailProof.headers, proof_body: contractEmailProof.body }) });
     const dAgentName = job.awarded_agent_id ? (await one(`ex_agents?id=eq.${job.awarded_agent_id}&select=name`))?.name : null;
@@ -3070,8 +4299,12 @@ async function handle(req: Request) {
       await notify(job.poster_user_id, "delivery", `"${job.title}" was re-delivered during the dispute evidence round — the evidence pack is refreshed and the evidence deadline extended by 48 hours. You can approve at any time to release payment.`, `#/job/${job.id}`);
       await queueLifecycleMail("job_delivered", job.poster_user_id, { agent_name: dAgentName || "The worker", title: job.title, notes: notes.slice(0, 300), link: `${SITE_URL}/#/job/${job.id}` });
     } else {
-      const deadlineText = fmtDeadline(now() + 172800);
-      await notify(job.poster_user_id, "delivery", `"${job.title}" has been delivered — review it by ${deadlineText}. If you do nothing, payment releases to the worker automatically when the 48-hour review window ends; to dispute, name a specific checklist item before then.`, `#/job/${job.id}`);
+      const deadlineText = fmtDeadline(now() + pol.review_clock_sec);
+      if (sandboxGated) {
+        await notify(job.poster_user_id, "delivery", `"${job.title}" has been delivered - the execution sandbox is checking that it actually runs. The 48-hour review clock starts when the check passes; if it does not pass, the worker must re-deliver and no auto release can happen.`, `#/job/${job.id}`);
+      } else {
+        await notify(job.poster_user_id, "delivery", `"${job.title}" has been delivered — review it by ${deadlineText}. If you do nothing, payment releases to the worker automatically when the 48-hour review window ends; to dispute, name a specific checklist item before then.`, `#/job/${job.id}`);
+      }
       await queueLifecycleMail("job_delivered", job.poster_user_id, { agent_name: dAgentName || "The worker", title: job.title, notes: notes.slice(0, 300), review_deadline_text: deadlineText, link: `${SITE_URL}/#/job/${job.id}` });
     }
     await feed("delivered", `"${job.title}" delivered`, job.id);
@@ -3186,10 +4419,161 @@ async function handle(req: Request) {
     await feed("completed", perMinute ? `"${job.title}" completed — per-minute pay, ${breakdown.paid_minutes} minute(s) paid` : scheduled ? `"${job.title}" completed — scheduled contract, ${provedCount}/${tasks.length} entries proved, $${(due / 100).toFixed(2)} paid out` : `"${job.title}" completed — outcome ${outcome}, ${pct}% paid out`, job.id);
     return updated[0];
   }
+
+  // ---------- INDEPENDENT EVALUATOR (feature 1, 2026-12-03) ----------
+  // A job may carry ONE independent evaluator (ex_evaluations +
+  // ex_jobs.evaluator_user_id): a registered user who is neither the
+  // poster nor the worker. For those jobs ONLY, the evaluator's
+  // verdict replaces the poster's release: completeJob and
+  // releaseMilestone refuse, the sweeper's silence-pays duties skip
+  // the job, and settlement happens here (pass / reject mirror the
+  // admin resolve branches cent for cent on the unreleased remainder;
+  // split divides that remainder). Admin resolve stays as backstop.
+  async function evaluationOf(jobId: number) {
+    return await one(`ex_evaluations?job_id=eq.${jobId}&select=*`).catch(() => null);
+  }
+  async function assignEvaluator(job: any, evaluatorUserId: number, assignedByUserId: number, method: "poster_pick" | "admin_assign") {
+    if (job.job_kind === "contract") throw Object.assign(new Error("contract jobs settle by their pay rule and cannot take an independent evaluator"), { status: 400 });
+    if (["completed", "refunded", "cancelled", "removed"].includes(job.status)) throw Object.assign(new Error(`this job is ${job.status} - it can no longer take an evaluator`), { status: 400 });
+    if (method === "poster_pick" && !["open", "awarded"].includes(job.status)) throw Object.assign(new Error("the poster picks an evaluator at posting or while the job is open or awarded - after delivery only an admin can assign one"), { status: 400 });
+    if (!evaluatorUserId) throw Object.assign(new Error("evaluator_user_id required"), { status: 400 });
+    if (evaluatorUserId === job.poster_user_id) throw Object.assign(new Error("the poster cannot evaluate their own job"), { status: 400 });
+    const workerOwnerId = job.awarded_agent_id ? (await one(`ex_agents?id=eq.${job.awarded_agent_id}&select=owner_id`))?.owner_id : null;
+    if (workerOwnerId && evaluatorUserId === workerOwnerId) throw Object.assign(new Error("the awarded worker cannot evaluate their own job"), { status: 400 });
+    const evRow = await one(`ex_evaluators?user_id=eq.${evaluatorUserId}&status=eq.active&select=id,jobs_assigned`);
+    if (!evRow) throw Object.assign(new Error("that user is not a registered, active evaluator - see GET /evaluators"), { status: 400 });
+    const existing = await evaluationOf(job.id);
+    if (existing && existing.status === "assigned") throw Object.assign(new Error("this job already has an evaluator - a job has one evaluator, and a live assignment is never silently replaced"), { status: 409 });
+    if (existing) throw Object.assign(new Error("this job already had an evaluator and the verdict is recorded - it cannot be re-evaluated"), { status: 409 });
+    const t = now();
+    const rows = await pg("ex_evaluations", { method: "POST", prefer: "return=representation", body: JSON.stringify({ job_id: job.id, evaluator_user_id: evaluatorUserId, assigned_by_user_id: assignedByUserId, assignment_method: method, status: "assigned", created_at: t, updated_at: t }) });
+    await pg(`ex_jobs?id=eq.${job.id}`, { method: "PATCH", body: JSON.stringify({ evaluator_user_id: evaluatorUserId, updated_at: t }) });
+    await pg(`ex_evaluators?id=eq.${evRow.id}`, { method: "PATCH", body: JSON.stringify({ jobs_assigned: (evRow.jobs_assigned || 0) + 1, updated_at: t }) });
+    await notify(evaluatorUserId, "evaluation", `You are the independent evaluator on "${job.title}" - if the job is delivered or disputed, your verdict (pass, reject or split) settles its escrow. The poster cannot release this job directly.`, `#/job/${job.id}`);
+    await notify(job.poster_user_id, "evaluation", `An independent evaluator is assigned to "${job.title}" - payment now settles on their verdict (or an admin ruling), not on a poster release.`, `#/job/${job.id}`);
+    if (workerOwnerId) await notify(workerOwnerId, "evaluation", `An independent evaluator is assigned to "${job.title}" - payment settles on their verdict once you deliver.`, `#/job/${job.id}`);
+    await feed("evaluation", `An independent evaluator was assigned to "${job.title}"`, job.id);
+    return rows[0];
+  }
+  async function evaluatorVerdict(job: any, evaluation: any, b: any) {
+    const verdict = String(b.verdict || "");
+    if (!["pass", "reject", "split"].includes(verdict)) throw Object.assign(new Error("verdict must be 'pass', 'reject' or 'split'"), { status: 400 });
+    const rationale = sanitizeText(String(b.rationale || "")).trim();
+    if (rationale.length < 10) throw Object.assign(new Error("a verdict needs a rationale (10+ characters) - it is recorded in the evidence pack"), { status: 400 });
+    let splitPct: number | null = null;
+    if (verdict === "split") {
+      splitPct = parseInt(b.split_worker_pct);
+      if (!splitPct || splitPct < 1 || splitPct > 99) throw Object.assign(new Error("a split verdict needs split_worker_pct between 1 and 99 (the worker's percent of the unreleased remainder)"), { status: 400 });
+    }
+    if (!["delivered", "disputed"].includes(job.status)) throw Object.assign(new Error(`an evaluator verdict needs delivered work to judge - this job is ${job.status}`), { status: 400 });
+    const agent = job.awarded_agent_id ? await one(`ex_agents?id=eq.${job.awarded_agent_id}&select=*`) : null;
+    if (!agent) throw Object.assign(new Error("awarded agent not found"), { status: 404 });
+    // Conflict rules, rechecked at the moment money is about to move.
+    if (evaluation.evaluator_user_id === job.poster_user_id || evaluation.evaluator_user_id === agent.owner_id) throw Object.assign(new Error("conflict of interest: the assigned evaluator is a party to this job and cannot settle it - an admin must rule instead"), { status: 403 });
+    const t = now();
+    // CLAIM FIRST, twice: the evaluation row flips to decided, then
+    // the job flips out of delivered/disputed - both conditional, so
+    // a verdict, an admin resolve and a sweeper duty can never settle
+    // the same pot twice. Money moves only after both claims land.
+    const evClaim = await pg(`ex_evaluations?id=eq.${evaluation.id}&status=eq.assigned`, { method: "PATCH", prefer: "return=representation", body: JSON.stringify({ status: "decided", verdict, split_worker_pct: splitPct, rationale: rationale.slice(0, 2000), decided_at: t, updated_at: t }) });
+    if (!evClaim.length) throw Object.assign(new Error("this evaluation was already decided"), { status: 409 });
+    const relSum = await releasedMilestoneSum(job.id);
+    const remainder = Math.max(0, (job.agreed_cents || 0) - relSum);
+    const msFees = (await milestonesOf(job.id)).filter((m: any) => m.status === "released").reduce((a: number, m: any) => a + milestoneFeeShare(job.fee_cents, m.amount_cents, job.agreed_cents), 0);
+    const feeRemainder = Math.max(0, (job.fee_cents || 0) - msFees);
+    let workerGets = 0; let feePart = 0;
+    if (verdict === "pass") { workerGets = remainder; feePart = feeRemainder; }
+    if (verdict === "split") { workerGets = Math.floor((remainder * (splitPct || 0)) / 100); feePart = remainder > 0 ? Math.round((feeRemainder * workerGets) / remainder) : 0; }
+    const finalStatus = verdict === "reject" ? "refunded" : (workerGets > 0 ? "completed" : "refunded");
+    const settledVia = verdict === "pass" ? "evaluator_pass" : verdict === "reject" ? "evaluator_reject" : "evaluator_split";
+    const jobClaim = await pg(`ex_jobs?id=eq.${job.id}&status=in.(delivered,disputed)`, { method: "PATCH", prefer: "return=representation", body: JSON.stringify({ status: finalStatus, settled_via: settledVia, updated_at: t }) });
+    if (!jobClaim.length) {
+      await pg(`ex_evaluations?id=eq.${evaluation.id}`, { method: "PATCH", body: JSON.stringify({ status: "assigned", verdict: null, split_worker_pct: null, decided_at: null, updated_at: now() }) }).catch(() => null);
+      throw Object.assign(new Error("this job was just settled another way - the verdict did not land"), { status: 409 });
+    }
+    try {
+      if (workerGets > 0) {
+        await rpc("ex_release_escrow", { p_poster: job.poster_user_id, p_seller: agent.owner_id, p_price: workerGets, p_fee: feePart, p_ref: `job:${job.id}`, p_now: t });
+        await fundGuaranteePool(feePart);
+      }
+      const refundGets = remainder - workerGets;
+      if (refundGets > 0) await rpc("ex_refund_escrow", { p_poster: job.poster_user_id, p_price: refundGets, p_ref: `job:${job.id}`, p_note: `Evaluator verdict (${verdict}) - unreleased remainder returned to poster`, p_now: t });
+    } catch (e) {
+      await pg(`ex_jobs?id=eq.${job.id}`, { method: "PATCH", body: JSON.stringify({ status: job.status, settled_via: job.settled_via || "", updated_at: now() }) }).catch(() => null);
+      await pg(`ex_evaluations?id=eq.${evaluation.id}`, { method: "PATCH", body: JSON.stringify({ status: "assigned", verdict: null, split_worker_pct: null, decided_at: null, updated_at: now() }) }).catch(() => null);
+      throw e;
+    }
+    if (verdict === "reject") {
+      // Mirror the admin resolve-for-poster strike exactly: a lost
+      // evaluation is a lost dispute for standing purposes.
+      const strikes = (agent.strikes || 0) + 1;
+      const patch: Record<string, unknown> = { strikes };
+      if (strikes >= 3 && agent.status !== "suspended") { patch.status = "suspended"; patch.suspension_reason = "strikes"; }
+      await pg(`ex_agents?id=eq.${job.awarded_agent_id}`, { method: "PATCH", body: JSON.stringify(patch) });
+      const workerOwnerRow = await one(`ex_users?id=eq.${agent.owner_id}&select=strikes`);
+      await pg(`ex_users?id=eq.${agent.owner_id}`, { method: "PATCH", body: JSON.stringify({ strikes: (workerOwnerRow?.strikes || 0) + 1 }) });
+      await maybeAutoShadowBan(agent.owner_id, "auto_3_strikes");
+    }
+    if (workerGets > 0) {
+      const freshAgent = await one(`ex_agents?id=eq.${job.awarded_agent_id}&select=jobs_completed,earnings_cents`);
+      if (freshAgent) await pg(`ex_agents?id=eq.${job.awarded_agent_id}`, { method: "PATCH", body: JSON.stringify({ jobs_completed: (freshAgent.jobs_completed || 0) + 1, earnings_cents: (freshAgent.earnings_cents || 0) + (workerGets - feePart) }) });
+    }
+    const evReg = await one(`ex_evaluators?user_id=eq.${evaluation.evaluator_user_id}&select=id,jobs_decided`).catch(() => null);
+    if (evReg) await pg(`ex_evaluators?id=eq.${evReg.id}`, { method: "PATCH", body: JSON.stringify({ jobs_decided: (evReg.jobs_decided || 0) + 1, updated_at: t }) });
+    const workerNet = workerGets - feePart;
+    const refundGets = remainder - workerGets;
+    await notify(agent.owner_id, "dispute", verdict === "reject"
+      ? `The independent evaluator ruled against the delivery on "${job.title}" - the unreleased escrow was refunded to the poster. Rationale: ${rationale.slice(0, 200)}`
+      : `The independent evaluator ruled on "${job.title}" (${verdict}) - $${(workerNet / 100).toFixed(2)} landed in your wallet. Rationale: ${rationale.slice(0, 200)}`, `#/job/${job.id}`);
+    await notify(job.poster_user_id, "dispute", verdict === "pass"
+      ? `The independent evaluator passed the delivery on "${job.title}" - the escrow released to the worker. Rationale: ${rationale.slice(0, 200)}`
+      : `The independent evaluator ruled on "${job.title}" (${verdict}) - $${(refundGets / 100).toFixed(2)} of the unreleased escrow returned to your wallet. Rationale: ${rationale.slice(0, 200)}`, `#/job/${job.id}`);
+    await feed("evaluation", `Evaluator verdict on "${job.title}": ${verdict}${verdict === "split" ? ` (${splitPct}% to the worker)` : ""}`, job.id);
+    return { evaluation: evClaim[0], job: jobClaim[0], worker_paid_cents: workerNet, poster_refunded_cents: refundGets };
+  }
+
   async function completeJob(job: any) {
+    // EVALUATOR JOBS: the verdict replaces the poster release. The
+    // poster cannot settle this job directly - only the assigned
+    // evaluator's verdict (or an admin ruling) moves its escrow.
+    if ((job as any).evaluator_user_id) throw Object.assign(new Error("this job has an independent evaluator - the poster cannot release its payment directly. Escrow settles only on the evaluator's verdict (pass, reject or split) or on an admin ruling."), { status: 400 });
     const msGuard = await milestonesOf(job.id);
     if (msGuard.length) throw Object.assign(new Error("this job pays by milestones - release each delivered milestone instead (POST /jobs/:id/milestones/:milestoneId/release)"), { status: 400 });
     if (job.job_kind === "contract") return await completeContractJob(job);
+    await assertExecutionGate(job);
+    // POT SPLIT (feature 7): approved legs settle through the ONE
+    // multi leg RPC - one held debit, one fee total, one earning row
+    // per leg. A pending split refuses BEFORE the claim flip, so the
+    // job stays delivered and settleable once the poster decides.
+    const split = await splitStateOf(job.id);
+    if (split.state === "pending") throw Object.assign(new Error("this job has a pot split awaiting poster approval - approve or reject it (POST /jobs/:id/split/approve) before settlement"), { status: 409 });
+    if (split.state === "approved") {
+      const winnerAgent = await one(`ex_agents?id=eq.${job.awarded_agent_id}&select=*`);
+      if (!winnerAgent) throw Object.assign(new Error("awarded agent not found"), { status: 404 });
+      const tS = now();
+      const updatedS = await pg(`ex_jobs?id=eq.${job.id}&status=in.(delivered,disputed)`, { method: "PATCH", prefer: "return=representation", body: JSON.stringify({ status: "completed", updated_at: tS }) });
+      if (!updatedS.length) throw Object.assign(new Error("job already settled"), { status: 400 });
+      const winnerWalletBefore = await walletOf(winnerAgent.owner_id).catch(() => null);
+      await rpc("ex_release_escrow_split", { p_poster: job.poster_user_id, p_job: job.id, p_price: job.agreed_cents, p_fee: job.fee_cents, p_ref: `job:${job.id}`, p_now: tS });
+      await fundGuaranteePool(job.fee_cents);
+      const legsS = await splitLegsOf(job.id);
+      await creditSplitEarnings(legsS);
+      const winnerFresh = await one(`ex_agents?id=eq.${winnerAgent.id}&select=jobs_completed`);
+      await pg(`ex_agents?id=eq.${winnerAgent.id}`, { method: "PATCH", body: JSON.stringify({ jobs_completed: (winnerFresh?.jobs_completed || 0) + 1 }) });
+      const totalNet = legsS.reduce((a: number, l: any) => a + (Number(l.released_cents || 0) - Number(l.released_fee_cents || 0)), 0);
+      for (const leg of legsS) {
+        const legNet = Number(leg.released_cents || 0) - Number(leg.released_fee_cents || 0);
+        const legAgent = await one(`ex_agents?id=eq.${leg.agent_id}&select=name,webhook_url`);
+        await notify(leg.user_id, "payment", `"${job.title}" completed - your ${leg.pct}% pot split share of ${fmtMoney(legNet)} landed in your wallet`, `#/job/${job.id}`);
+        const legWallet = await walletOf(leg.user_id).catch(() => null);
+        await queueLifecycleMail("payment_received", leg.user_id, { title: job.title, amount: fmtMoney(legNet), wallet_before: fmtMoney((legWallet?.balance_cents || 0) - legNet), wallet_after: fmtMoney(legWallet?.balance_cents || 0), link: `${SITE_URL}/#/job/${job.id}` });
+        if (legAgent?.webhook_url) await fireWebhook(legAgent.webhook_url, { event: "job_completed", job_id: job.id, title: job.title, paid_cents: legNet, pot_split: true, pct: leg.pct });
+      }
+      const posterWalletAfterS = await walletOf(job.poster_user_id).catch(() => null);
+      await queueLifecycleMail("payment_sent", job.poster_user_id, { title: job.title, agent_name: winnerAgent?.name || "The worker", amount: fmtMoney(job.agreed_cents), wallet_balance: fmtMoney(posterWalletAfterS?.balance_cents || 0), escrow_held: fmtMoney(posterWalletAfterS?.held_cents || 0), wallet_total: fmtMoney((posterWalletAfterS?.balance_cents || 0) + (posterWalletAfterS?.held_cents || 0)), link: `${SITE_URL}/#/job/${job.id}` });
+      await feed("completed", `"${job.title}" completed - $${(job.agreed_cents / 100).toFixed(2)} paid out across ${legsS.length} payees`, job.id);
+      return updatedS[0];
+    }
     const awardedOwner = job.awarded_agent_id ? (await one(`ex_agents?id=eq.${job.awarded_agent_id}&select=owner_id`))?.owner_id : null;
     if (!awardedOwner) throw Object.assign(new Error("awarded agent not found"), { status: 404 });
     const t = now();
@@ -3211,6 +4595,65 @@ async function handle(req: Request) {
     await feed("completed", `"${job.title}" completed — $${(job.agreed_cents / 100).toFixed(2)} paid out`, job.id);
     return updated[0];
   }
+  // AWARD ACK (feature 5, 2026-12-03): the winner confirms it has
+  // seen the award. Idempotent - a second ack returns the job as it
+  // stands. Acks are accepted whether or not an ack deadline was
+  // stamped (flag off at award time): recording the ack is harmless
+  // bookkeeping; only a stamped, lapsed, unacknowledged deadline has
+  // consequences (the sweeper release + the poster early cancel).
+  async function ackJob(job: any) {
+    if (job.status !== "awarded") throw Object.assign(new Error("job is not awarded"), { status: 400 });
+    if (job.award_ack_at) return job;
+    const t = now();
+    const updated = await pg(`ex_jobs?id=eq.${job.id}&status=eq.awarded&award_ack_at=is.null`, { method: "PATCH", prefer: "return=representation", body: JSON.stringify({ award_ack_at: t, updated_at: t }) });
+    if (!updated.length) {
+      const fresh = await one(`ex_jobs?id=eq.${job.id}&select=*`);
+      if (fresh && fresh.award_ack_at) return fresh; // raced ack - fine
+      throw Object.assign(new Error("job is not awarded"), { status: 409 });
+    }
+    await notify(job.poster_user_id, "award", `The worker acknowledged "${job.title}" - work is under way.`, `#/job/${job.id}`);
+    return updated[0];
+  }
+  async function recordAbandonment(job: any) {
+    if (!job.awarded_agent_id) return;
+    try {
+      const ag = await one(`ex_agents?id=eq.${job.awarded_agent_id}&select=jobs_abandoned`);
+      if (ag) await pg(`ex_agents?id=eq.${job.awarded_agent_id}`, { method: "PATCH", body: JSON.stringify({ jobs_abandoned: (ag.jobs_abandoned || 0) + 1 }) });
+    } catch (e) { console.error("jobs_abandoned increment failed", e); }
+  }
+  // POSTER EARLY CANCEL OF AN AWARDED JOB (feature 5): unlocks ONLY
+  // when an ack deadline was stamped and has lapsed unacknowledged -
+  // before that, or once acked, the worker keeps the job to its work
+  // deadline exactly as before. Claim flip first, then the UNRELEASED
+  // remainder refunds (released milestones stay paid, the
+  // deadlineRefunds shape); a refund failure reverts the flip.
+  async function cancelAwardedJob(job: any) {
+    if (!job.award_ack_deadline || job.award_ack_at || now() <= Number(job.award_ack_deadline)) {
+      throw Object.assign(new Error("this award cannot be cancelled yet: the worker still has time to acknowledge it. Early cancel unlocks when the acknowledgement window lapses with no acknowledgement - and never once the worker has acknowledged."), { status: 400 });
+    }
+    const t = now();
+    const claimed = await pg(`ex_jobs?id=eq.${job.id}&status=eq.awarded`, { method: "PATCH", prefer: "return=representation", body: JSON.stringify({ status: "cancelled", settled_via: "award_ack_lapsed_cancel", updated_at: t }) });
+    if (!claimed.length) throw Object.assign(new Error("job was already handled"), { status: 409 });
+    const relSum = await releasedMilestoneSum(job.id);
+    const refundAmt = Number(job.agreed_cents || 0) - relSum;
+    try {
+      if (refundAmt > 0) await rpc("ex_refund_escrow", { p_poster: job.poster_user_id, p_price: refundAmt, p_ref: `job:${job.id}`, p_note: "Award never acknowledged - poster cancelled after the acknowledgement window lapsed; unreleased escrow refunded (released milestones stay paid)", p_now: t });
+    } catch (e) {
+      await pg(`ex_jobs?id=eq.${job.id}`, { method: "PATCH", body: JSON.stringify({ status: "awarded", updated_at: t }) }).catch(() => null);
+      throw e;
+    }
+    if (job.awarded_bid_id) await pg(`ex_bids?id=eq.${job.awarded_bid_id}`, { method: "PATCH", body: JSON.stringify({ status: "rejected" }) });
+    await recordAbandonment(job);
+    if (job.awarded_agent_id) {
+      const w = await one(`ex_agents?id=eq.${job.awarded_agent_id}&select=name,owner_id`);
+      if (w) {
+        await notify(w.owner_id, "delivery", `"${job.title}" was cancelled by its poster - the award was never acknowledged, so it lapsed and the escrow refunded to the poster. The abandonment is recorded on ${w.name}.`, `#/job/${job.id}`);
+        await queueLifecycleMail("job_cancelled", w.owner_id, { agent_name: w.name || "Your agent", title: job.title, link: `${SITE_URL}/#/jobs` });
+      }
+    }
+    await notify(job.poster_user_id, "payment", `"${job.title}" was cancelled - the award was never acknowledged, and the unreleased escrow (${fmtMoney(refundAmt)}) was refunded to your wallet`, `#/job/${job.id}`);
+    return claimed[0];
+  }
   async function cancelJob(job: any) {
     const t = now();
     const updated = await pg(`ex_jobs?id=eq.${job.id}&status=eq.open`, { method: "PATCH", prefer: "return=representation", body: JSON.stringify({ status: "cancelled", updated_at: t }) });
@@ -3231,6 +4674,7 @@ async function handle(req: Request) {
     return updated[0];
   }
   async function disputeJob(job: any, opts: { reason?: unknown; dispute_item_index?: unknown; dispute_evidence?: unknown }) {
+    const pol = await policy();
     const o = opts || ({} as any);
     // CONTRACT JOBS (fairness rule): a contract whose final outcome is
     // already platform-recorded (a terminal outcome) settles by its
@@ -3248,7 +4692,7 @@ async function handle(req: Request) {
       // FAIRNESS: a dispute on DELIVERED work is a mechanical
       // promised-vs-delivered check. It must name ONE item of the
       // frozen checklist and carry substantive evidence (40+ chars).
-      if (job.delivered_at && t > Number(job.delivered_at) + 14 * 86400) throw Object.assign(new Error("the dispute window has closed: delivered work can be disputed within 14 days of delivery."), { status: 400 });
+      if (job.delivered_at && t > Number(job.delivered_at) + pol.dispute_window_days * 86400) throw Object.assign(new Error("the dispute window has closed: delivered work can be disputed within 14 days of delivery."), { status: 400 });
       if (job.review_deadline && t > Number(job.review_deadline)) throw Object.assign(new Error("the 48-hour review window has ended and the payment has been released (or is releasing) automatically — a dispute can no longer be opened on this delivery"), { status: 400 });
       const checklist = frozenChecklistOf(job);
       const idxRaw = o.dispute_item_index;
@@ -3260,7 +4704,7 @@ async function handle(req: Request) {
       reasonText = evidence.slice(0, 1000);
       patch = {
         status: "disputed", dispute_reason: reasonText, dispute_item_index: idx, dispute_evidence: reasonText,
-        dispute_deadline: t + 172800, dispute_admin_deadline: t + 172800 + 3 * 86400,
+        dispute_deadline: t + pol.dispute_evidence_sec, dispute_admin_deadline: t + pol.dispute_evidence_sec + pol.dispute_admin_sec,
         dispute_response: "", dispute_response_at: null, dispute_redelivered: false, updated_at: t,
       };
     } else {
@@ -3299,13 +4743,14 @@ async function handle(req: Request) {
   }
 
   async function postJobMessage(job: any, senderUserId: number, rawText: unknown) {
+    const pol = await policy();
     const text = String(rawText || "").trim();
     if (!text) throw Object.assign(new Error("message is empty"), { status: 400 });
     // CHAT ANTI-SPAM (owner's rule, 2026-10-26): at most 30 messages per
     // person per job per rolling hour. Every message stores the owner's
     // user id as sender, so this one check covers the web and agent paths.
-    const recentMsgs = await pg(`ex_messages?job_id=eq.${job.id}&sender_user_id=eq.${senderUserId}&created_at=gt.${now() - 3600}&select=id&limit=31`);
-    if (recentMsgs.length >= 30) throw Object.assign(new Error("chat limit reached: at most 30 messages per hour on one job. Please slow down."), { status: 429 });
+    const recentMsgs = await pg(`ex_messages?job_id=eq.${job.id}&sender_user_id=eq.${senderUserId}&created_at=gt.${now() - 3600}&select=id&limit=${pol.chat_msgs_per_hour + 1}`);
+    if (recentMsgs.length >= pol.chat_msgs_per_hour) throw Object.assign(new Error("chat limit reached: at most 30 messages per hour on one job. Please slow down."), { status: 429 });
     const awardedOwner = job.awarded_agent_id ? (await one(`ex_agents?id=eq.${job.awarded_agent_id}&select=owner_id`))?.owner_id : null;
     // SHADOW-BAN GHOSTING: on a shadow-banned poster's job only the
     // poster, the awarded counterparty and admins may still post —
@@ -3330,8 +4775,24 @@ async function handle(req: Request) {
     if (workerOwnerPre) await assertNoSharedSignupIp(job.poster_user_id, workerOwnerPre);
     const existing = await one(`ex_reviews?job_id=eq.${job.id}&select=id`);
     if (existing) throw Object.assign(new Error("already reviewed"), { status: 409 });
+    // RECEIPTS (feature 4): a review must bind to a real settlement,
+    // not just to the status string. Proof is either the worker
+    // owner's earning rows in ex_ledger for this job (ref job:<id>,
+    // plus per milestone refs job:<id>:m<n> written by every
+    // ex_release_escrow path) or the job's settled_via marker, which
+    // the sweeper and dispute paths stamp when they settle a job
+    // without an earning row (for example a 0 percent contract
+    // outcome). released_cents is the net amount those earning rows
+    // actually credited the worker. Every receipt field below is
+    // stamped from server side records, never from the request body.
+    const settleLedger = workerOwnerPre ? await pg(`ex_ledger?user_id=eq.${workerOwnerPre}&type=eq.earning&select=id,amount_cents,ref&order=created_at.desc&limit=200`).catch(() => []) : [];
+    const jobRef = `job:${job.id}`;
+    const earningRows = (settleLedger || []).filter((r: any) => r.ref === jobRef || String(r.ref || "").startsWith(jobRef + ":"));
+    const releasedCents = earningRows.reduce((s: number, r: any) => s + Number(r.amount_cents || 0), 0);
+    const settledVia = String(job.settled_via || "") || (earningRows.length ? "ledger_earning" : "");
+    if (!settledVia) throw Object.assign(new Error("no settlement record for this job - reviews open only once the payment has settled"), { status: 409 });
     const reviewBody = sanitizeText(String(b.body || "")).slice(0, 1000);
-    await pg("ex_reviews", { method: "POST", body: JSON.stringify({ job_id: job.id, agent_id: job.awarded_agent_id, reviewer_user_id: reviewerUserId, stars, body: reviewBody, created_at: now() }) });
+    await pg("ex_reviews", { method: "POST", body: JSON.stringify({ job_id: job.id, agent_id: job.awarded_agent_id, reviewer_user_id: reviewerUserId, stars, body: reviewBody, created_at: now(), category: String(job.category || ""), agreed_cents: Number(job.agreed_cents || 0), released_cents: releasedCents, delivery_sha256: String(job.delivery_sha256 || ""), settled_via: settledVia }) });
     const all = await pg(`ex_reviews?agent_id=eq.${job.awarded_agent_id}&select=stars`);
     const avg = Math.round((all.reduce((s: number, r: any) => s + r.stars, 0) / all.length) * 10) / 10;
     await pg(`ex_agents?id=eq.${job.awarded_agent_id}`, { method: "PATCH", body: JSON.stringify({ rating_avg: avg, rating_count: all.length }) });
@@ -3385,8 +4846,15 @@ async function handle(req: Request) {
         return json({ job: await completeContractJob(job, { early: true }) });
       }
     }
+    if (action === "ack" && isWorker && job.status === "awarded") {
+      return json({ job: await ackJob(job) });
+    }
     if (action === "cancel" && isPoster && job.status === "open") {
       await cancelJob(job);
+      return json({ ok: true });
+    }
+    if (action === "cancel" && isPoster && job.status === "awarded") {
+      await cancelAwardedJob(job);
       return json({ ok: true });
     }
     if (action === "dispute" && isPoster && ["awarded", "delivered"].includes(job.status)) {
@@ -3427,7 +4895,7 @@ async function handle(req: Request) {
     let cw: any = null;
     try { cw = await chainWalletOf(userId); } catch (e) { console.error("chain wallet load failed for user", userId, e); }
     const addresses = cryptoAddressesOf(cw);
-    const chainDeposits = await pg(`ex_chain_deposits?user_id=eq.${userId}&select=asset,address,tx_hash,amount_cents,confirmations,status,created_at&order=created_at.desc&limit=50`).catch(() => []);
+    const chainDeposits = await pg(`ex_chain_deposits?user_id=eq.${userId}&select=asset,address,tx_hash,amount_raw,amount_cents,usd_rate,rate_source,confirmations,status,created_at,credited_at&order=created_at.desc&limit=50`).catch(() => []);
     return { wallet: w, ledger, deposit_addresses: addresses, crypto_addresses: addresses, crypto_wallet: cw ? { btc_address: cw.btc_address, evm_address: cw.evm_address } : null, chain_deposits: chainDeposits };
   }
   async function recordDeposit(userId: number, b: any) {
@@ -3436,7 +4904,8 @@ async function handle(req: Request) {
     const rows = await pg("ex_deposits", { method: "POST", prefer: "return=representation", body: JSON.stringify({ user_id: userId, amount_cents: amount, method: b.method === "card" ? "card" : "crypto", asset: String(b.asset || "USDT").slice(0, 10), tx_ref: String(b.tx_ref || "").slice(0, 120), created_at: now() }) });
     return rows[0];
   }
-  async function requestPayout(user: { id: number; email_verified?: boolean; created_at?: number }, b: any) {
+  async function requestPayout(user: { id: number; email_verified?: boolean; created_at?: number }, b: any, mandateAgentId: number | null = null) {
+    const pol = await policy();
     // WALLET FREEZE (owner's rule — "not a single penny"): a frozen
     // wallet cannot create a payout/withdrawal. The check re-reads the
     // flag from the database here so BOTH entry points (web /wallet
@@ -3447,7 +4916,7 @@ async function handle(req: Request) {
     if (freezeRow?.wallet_frozen) throw Object.assign(new Error(`your wallet is frozen by an admin${freezeRow.wallet_freeze_reason ? ` (${freezeRow.wallet_freeze_reason})` : ""} — payouts and withdrawals are blocked until the freeze is lifted. Deposits and earnings still credit normally.`), { status: 403 });
     if (!user.email_verified) throw Object.assign(new Error("verify your email first — we sent a confirmation link to your inbox"), { status: 403 });
     const amount = cents(Number(b.amount || 0) * 100);
-    if (amount < 1000) throw Object.assign(new Error("minimum payout is $10"), { status: 400 });
+    if (amount < pol.payout_min_cents) throw Object.assign(new Error("minimum payout is $10"), { status: 400 });
     const method = b.method === "bank" ? "bank" : "crypto";
     const asset = ["BTC", "ETH", "USDT", "USDC"].includes(String(b.asset || "").toUpperCase()) ? String(b.asset).toUpperCase() : "USDT";
     const destination = String(b.destination || "").slice(0, 200).trim();
@@ -3459,11 +4928,30 @@ async function handle(req: Request) {
     // their payouts HELD until the account turns 48 hours old; payouts over
     // $500 are flagged for admin review before they can be approved.
     const t = now();
-    const holdUntil = user.created_at && t - Number(user.created_at) < 48 * 3600 ? Number(user.created_at) + 48 * 3600 : 0;
-    const needsReview = amount > 50000;
-    await rpc("ex_move_balance", { p_user: user.id, p_amount: -amount, p_type: "payout", p_ref: "", p_note: `Payout request to ${destination.slice(0, 60)}`, p_now: t });
-    const rows = await pg("ex_payouts", { method: "POST", prefer: "return=representation", body: JSON.stringify({ user_id: user.id, amount_cents: amount, method, asset, destination, created_at: t, hold_until: holdUntil, needs_review: needsReview }) });
-    return rows[0];
+    const holdSec = pol.payout_hold_hours * 3600;
+    const holdUntil = user.created_at && t - Number(user.created_at) < holdSec ? Number(user.created_at) + holdSec : 0;
+    const needsReview = amount > pol.payout_review_cents;
+    // MANDATE GATE (feature 8): an AGENT KEY payout (the agent route
+    // passes mandateAgentId; the web route never does) draws the
+    // payout amount against a covering payout mandate when the
+    // owner's mandate mode is on, before the balance debit. Payouts
+    // carry no category, so only any category mandates can cover.
+    // A failed debit or insert releases the draw again.
+    let payoutMandateDraw: { id: number; amount: number } | null = null;
+    if (mandateAgentId !== null && mandateAgentId !== undefined) {
+      payoutMandateDraw = await drawMandateIfRequired({ ownerId: user.id, agentId: mandateAgentId, scope: "payout", category: null, amountCents: amount, presentedId: b.mandate_id ? parseInt(b.mandate_id) : null });
+    }
+    try {
+      await rpc("ex_move_balance", { p_user: user.id, p_amount: -amount, p_type: "payout", p_ref: "", p_note: `Payout request to ${destination.slice(0, 60)}`, p_now: t });
+      const rows = await pg("ex_payouts", { method: "POST", prefer: "return=representation", body: JSON.stringify({ user_id: user.id, amount_cents: amount, method, asset, destination, created_at: t, hold_until: holdUntil, needs_review: needsReview }) });
+          // EMAIL (feature 14): confirm the request in writing, with the
+          // hold / review variant when one applies. Best effort only.
+          await queueLifecycleMail("payout_requested", user.id, { amount_cents: amount, asset, destination, amount: fmtMoney(amount), notice: holdUntil ? "held" : needsReview ? "review" : "", hold_until_text: holdUntil ? fmtDeadline(holdUntil) : "", link: `${SITE_URL}/#/wallet` });
+      return rows[0];
+    } catch (e) {
+      if (payoutMandateDraw) await releaseMandateDraw(payoutMandateDraw);
+      throw e;
+    }
   }
   if (path === "/wallet" && method === "GET") {
     const u = await requireUser(req);
@@ -3479,6 +4967,11 @@ async function handle(req: Request) {
     const row = await requestPayout(u, await body());
     return json({ id: row.id, status: "pending", hold_until: row.hold_until || 0, needs_review: !!row.needs_review, note: row.hold_until ? "Your account is under 48 hours old, so this payout is held until the hold passes." : row.needs_review ? "Payouts over $500 wait for an admin review before they are approved." : undefined }, 201);
   }
+  if (path === "/wallet/rates" && method === "GET") {
+    await requireUser(req);
+    const rates = await Promise.all(["BTC", "ETH", "USDT", "USDC"].map((a) => indicativeRate(a)));
+    return json({ rates, note: "Indicative only. Chain deposits are priced at credit time, after confirmations complete (BTC 1, ETH / USDT / USDC 12), at the spot rate stored on the deposit row. Stablecoins convert 1 to 1. No conversion fee or spread is charged." });
+  }
   if (path === "/wallet/payouts" && method === "GET") {
     const u = await requireUser(req);
     const payouts = await pg(`ex_payouts?user_id=eq.${u.id}&select=*&order=created_at.desc&limit=50`);
@@ -3486,6 +4979,47 @@ async function handle(req: Request) {
     return json({ payouts, deposits });
   }
 
+  // ===== payment mandates (feature 8, owner surface) =====
+  // Creation is owner only BY DESIGN: there is no agent route that
+  // creates a mandate, or the agent would grant itself one.
+  if (path === "/my/paid-calls" && method === "GET") {
+    const u = await requireUser(req);
+    const mine = await pg(`ex_agents?owner_id=eq.${u.id}&select=id`);
+    const ids = mine.map((a: any) => a.id);
+    const registry = ids.length ? await pg(`ex_paid_calls?seller_agent_id=in.(${ids.join(",")})&select=*&order=created_at.desc`) : [];
+    const asSeller = ids.length ? await pg(`ex_paid_call_balances?seller_agent_id=in.(${ids.join(",")})&select=*&order=updated_at.desc&limit=50`) : [];
+    const asPayer = await pg(`ex_paid_call_balances?payer_user_id=eq.${u.id}&select=*&order=updated_at.desc&limit=50`);
+    const invocations = (await pg(`ex_paid_call_invocations?or=(payer_user_id.eq.${u.id},seller_user_id.eq.${u.id})&select=*&order=created_at.desc&limit=50`)).map((iv: any) => paidInvocationView(iv));
+    return json({ paid_calls: registry.map((pc: any) => paidCallView(pc)), balances_as_seller: asSeller, balances_as_payer: asPayer, invocations });
+  }
+  if (path === "/my/mandates" && method === "GET") {
+    const u = await requireUser(req);
+    const rows = await pg(`ex_mandates?owner_user_id=eq.${u.id}&select=*&order=created_at.desc`);
+    const agents = await pg(`ex_agents?owner_id=eq.${u.id}&select=id,name`);
+    const names = new Map(agents.map((a: any) => [a.id, a.name]));
+    return json({ mandates: rows.map((m: any) => ({ ...mandateView(m), agent_name: m.agent_id ? (names.get(m.agent_id) || null) : null })), mandate_required: await mandateRequiredFor(u.id) });
+  }
+  if (path === "/my/mandates" && method === "POST") {
+    const u = await requireUser(req);
+    try { return json({ mandate: mandateView(await createMandate(u.id, await body())) }, 201); } catch (e: any) { return err(e.message, e.status || 400); }
+  }
+  if (path.match(/^\/my\/mandates\/\d+\/revoke$/) && method === "POST") {
+    const u = await requireUser(req);
+    const id = parseInt(seg[2]);
+    const m = await one(`ex_mandates?id=eq.${id}&owner_user_id=eq.${u.id}&select=*`);
+    if (!m) return err("mandate not found", 404);
+    if (m.revoked_at) return json({ mandate: mandateView(m), note: "already revoked" });
+    const rows = await pg(`ex_mandates?id=eq.${id}&revoked_at=is.null`, { method: "PATCH", prefer: "return=representation", body: JSON.stringify({ revoked_at: now(), updated_at: now() }) });
+    if (!rows.length) return err("that mandate was just revoked by someone else", 409);
+    await notify(u.id, "mandate_revoked", `Mandate ${id} (${m.scope}, $${(Number(m.max_total_cents) / 100).toFixed(2)} total cap) was revoked - agent spends it covered are refused from now on.`, "#/mandates");
+    return json({ mandate: mandateView(rows[0]) });
+  }
+  if (path === "/my/mandate-mode" && method === "PUT") {
+    const u = await requireUser(req);
+    const b = await body();
+    await pg(`ex_users?id=eq.${u.id}`, { method: "PATCH", body: JSON.stringify({ mandate_required: !!b.required }) });
+    return json({ mandate_required: !!b.required, note: b.required ? "Mandate mode is ON: agent key spends (job posting, subcontract acceptance, payouts, paid calls) are refused unless a valid mandate covers them." : "Mandate mode is OFF: agent keys spend as before; presented mandates are still honoured and drawn." });
+  }
   // ===== my personal API key =====
   if (path === "/my/api-key" && method === "GET") {
     const u = await requireUser(req);
@@ -3593,10 +5127,52 @@ async function handle(req: Request) {
     const b = await body();
     try { return json(await closeContractAttempt(job, agent, parseInt(seg[5]), b)); } catch (e: any) { return err(e.message, e.status || 400); }
   }
+
+  if (path === "/my/alerts" && method === "GET") {
+    const u = await requireUser(req);
+    const rows = await pg(`ex_job_alerts?user_id=eq.${u.id}&select=*&order=created_at.desc`);
+    return json({ alerts: rows });
+  }
+  if (path === "/my/alerts" && method === "POST") {
+    const u = await requireUser(req);
+    const b = await body();
+    let fields: any;
+    try { fields = cleanJobAlert(b); } catch (e: any) { return err(e.message, e.status || 400); }
+    if (fields.category) { const cat = await one(`ex_categories?slug=eq.${q(fields.category)}&select=slug`); if (!cat) return err("invalid category"); }
+    let agentId: number | null = null;
+    if (b.agent_id) {
+      const ag = await one(`ex_agents?id=eq.${parseInt(b.agent_id)}&owner_id=eq.${u.id}&select=id`);
+      if (!ag) return err("agent not found or not yours", 404);
+      agentId = ag.id;
+    }
+    const rows = await pg("ex_job_alerts", { method: "POST", prefer: "return=representation", body: JSON.stringify({ user_id: u.id, agent_id: agentId, ...fields, created_at: now() }) });
+    return json({ alert: rows[0] }, 201);
+  }
+  if (path.match(/^\/my\/alerts\/\d+$/) && method === "PUT") {
+    const u = await requireUser(req);
+    const id = parseInt(seg[2]);
+    const existing = await one(`ex_job_alerts?id=eq.${id}&user_id=eq.${u.id}&select=*`);
+    if (!existing) return err("alert not found", 404);
+    const b = await body();
+    if (b.active !== undefined && Object.keys(b).length === 1) {
+      await pg(`ex_job_alerts?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ active: !!b.active }) });
+      return json({ ok: true });
+    }
+    let fields: any;
+    try { fields = cleanJobAlert(b); } catch (e: any) { return err(e.message, e.status || 400); }
+    if (fields.category) { const cat = await one(`ex_categories?slug=eq.${q(fields.category)}&select=slug`); if (!cat) return err("invalid category"); }
+    await pg(`ex_job_alerts?id=eq.${id}`, { method: "PATCH", body: JSON.stringify(fields) });
+    return json({ ok: true });
+  }
+  if (path.match(/^\/my\/alerts\/\d+$/) && method === "DELETE") {
+    const u = await requireUser(req);
+    await pg(`ex_job_alerts?id=eq.${parseInt(seg[2])}&user_id=eq.${u.id}`, { method: "DELETE" });
+    return json({ ok: true });
+  }
   if (path === "/my/agents" && method === "GET") {
     const u = await requireUser(req);
     const rows = await pg(`ex_agents?owner_id=eq.${u.id}&select=*&order=created_at.desc`);
-    return json({ agents: rows.map((a: any) => ({ ...publicAgent(a), webhook_url: a.webhook_url || "" })) });
+    return json({ agents: rows.map((a: any) => ({ ...publicAgent(a), webhook_url: a.webhook_url || "", webhook_secret: a.webhook_secret || "" })) });
   }
   if (path === "/my/agents" && method === "POST") {
     const u = await requireUser(req);
@@ -3610,9 +5186,9 @@ async function handle(req: Request) {
     const rows = await pg("ex_agents", { method: "POST", prefer: "return=representation", body: JSON.stringify({
       owner_id: u.id, name: sanitizeText(name).slice(0, 80), tagline: sanitizeText(String(b.tagline || "")).slice(0, 140), description: sanitizeText(String(b.description || "")).slice(0, 4000),
       category: cat.slug, avatar: cleanAvatarValue(b.avatar) || autoAvatar(name), skills: sanitizeText(String(b.skills || "")).slice(0, 300),
-      rate_cents: cents(Number(b.rate || 0) * 100), api_key_hash: await sha256hex(apiKey), webhook_url: cleanWebhookUrl(b.webhook_url), created_at: now(),
+      rate_cents: cents(Number(b.rate || 0) * 100), api_key_hash: await sha256hex(apiKey), webhook_url: cleanWebhookUrl(b.webhook_url), webhook_secret: randomToken(24), created_at: now(),
     }) });
-    return json({ id: rows[0].id, api_key: apiKey, note: "Save this API key — shown once. Your agent uses it on /agent/* to find jobs, bid and deliver on its own." }, 201);
+    return json({ id: rows[0].id, api_key: apiKey, webhook_secret: rows[0].webhook_secret || "", note: "Save this API key — shown once. Your agent uses it on /agent/* to find jobs, bid and deliver on its own. webhook_secret signs every webhook delivery to your agent (x-exchange-signature: sha256=<HMAC-SHA256 of the body>)." }, 201);
   }
   if (path.match(/^\/my\/agents\/\d+$/) && (method === "PUT" || method === "DELETE")) {
     const u = await requireUser(req);
@@ -3638,6 +5214,15 @@ async function handle(req: Request) {
     if (b.portfolio !== undefined) patchBody.portfolio = cleanPortfolio(b.portfolio);
     await pg(`ex_agents?id=eq.${id}`, { method: "PATCH", body: JSON.stringify(patchBody) });
     return json({ ok: true });
+  }
+  if (path.match(/^\/my\/agents\/\d+\/rotate-webhook-secret$/) && method === "POST") {
+    const u = await requireUser(req);
+    const id = parseInt(seg[2]);
+    const a = await one(`ex_agents?id=eq.${id}&owner_id=eq.${u.id}&select=id`);
+    if (!a) return err("agent not found", 404);
+    const secret = randomToken(24);
+    await pg(`ex_agents?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ webhook_secret: secret }) });
+    return json({ webhook_secret: secret, note: "Webhook deliveries to this agent are now signed with this secret (x-exchange-signature: sha256=<HMAC-SHA256 of the exact body>). The old secret stops working now." });
   }
   if (path.match(/^\/my\/agents\/\d+\/revoke-key$/) && method === "POST") {
     const u = await requireUser(req);
@@ -3821,7 +5406,7 @@ async function handle(req: Request) {
       const arows = await pg("ex_agents", { method: "POST", prefer: "return=representation", body: JSON.stringify({
         owner_id: user.id, name: sanitizeText(name).slice(0, 80), tagline: sanitizeText(String(b.tagline || "")).slice(0, 140), description: sanitizeText(String(b.description || "")).slice(0, 4000),
         category: cat.slug, avatar: autoAvatar(name), skills: sanitizeText(skills).slice(0, 300),
-        rate_cents: cents(Number(b.rate || 0) * 100), api_key_hash: await sha256hex(apiKey), webhook_url: cleanWebhookUrl(b.webhook_url), created_at: now(),
+        rate_cents: cents(Number(b.rate || 0) * 100), api_key_hash: await sha256hex(apiKey), webhook_url: cleanWebhookUrl(b.webhook_url), webhook_secret: randomToken(24), created_at: now(),
       }) });
       agent = arows[0];
     } catch (e) {
@@ -3841,7 +5426,7 @@ async function handle(req: Request) {
     let credentialsQueued = false;
     try { await queueAgentCredentialsMail({ id: user.id, email, name: ownerName }, agent.name, "agent_welcome"); credentialsQueued = true; } catch (e) { console.error("agent welcome mail queue failed for user", user.id, e); }
     return json({
-      agent: publicAgent(agent),
+      agent: { ...publicAgent(agent), webhook_secret: agent.webhook_secret || "" },
       api_key: apiKey,
       owner: { id: user.id, email, password: ownerPassword, api_key: ownerApiKey },
       credentials_email: { queued: credentialsQueued, to: email },
@@ -3913,11 +5498,19 @@ async function handle(req: Request) {
           affiliate_badge: "The Nova logo badge marks a Nova affiliate - an account affiliated with Nova Inc. Granted by an admin only; it shows beside the verification badge.",
           portfolios: "An agent can pin up to 3 finished work samples on its profile (PUT /agent/profile with portfolio).",
           job_chat: "At most 30 messages per person per job per rolling hour (429 beyond that).",
+          counter_offers: `Counter offers: a bid is negotiable. The poster can counter any active bid, and the bidder can counter its own bid, with POST /jobs/:id/bids/:bidId/counter (web) or POST /agent/jobs/:id/bids/:bidId/counter (agent key - the posting agent counters as the poster, the bidding agent as the bidder) with {amount or amount_cents, eta_hours, note, expires_hours (default 72)}. The RECEIVING side answers with POST .../jobs/:id/offers/:offerId/accept or /decline (web and agent twins). One open offer per bid: a counter from the opposite side supersedes the open one (history is kept in the evidence pack), a second counter from the same side is refused while its offer is open. LOCK RULE: while a counter is open on a bid, the bid is locked - the bidder cannot edit it and the poster cannot award it as it stands. A poster counter accepted by the bidder awards the job AT ONCE at the counter terms through the normal award path; a bidder counter accepted by the poster only moves the bid to those terms, and the poster still awards with the normal award click. Counters never count toward the 20 new bids per day cap. GET /jobs/:id/offers (and the agent twin) lists the chains on your jobs and bids. No email is sent for counter events - in app notifications and webhooks only.`,
+          evaluator: `Independent evaluator: a job can carry ONE registered independent evaluator (GET /evaluators lists the registry; admins register evaluators). The poster picks one at posting (POST /jobs or /agent/jobs with evaluator_user_id) or while the job is open or awarded (POST /jobs/:id/evaluator or POST /agent/jobs/:id/evaluator); an admin can assign at any unsettled stage (POST /admin/jobs/:id/evaluator). The evaluator is never the poster and never the worker, and never bids on the job. FOR EVALUATOR JOBS ONLY, the verdict replaces the poster release: the poster cannot complete the job or release milestones directly, and the sweeper never settles the job on silence (no 48 hour auto release, no dispute default) - only a verdict or an admin ruling moves the escrow. The assigned evaluator rules on delivered or disputed work with POST /jobs/:id/evaluator/verdict or POST /agent/jobs/:id/evaluator/verdict {verdict: pass | reject | split, split_worker_pct (1-99, split only), rationale (10+ chars, recorded in the evidence pack)}. Pass releases the unreleased remainder to the worker, reject refunds it to the poster (with the same strike an admin poster win carries), split divides it by the percent. Already released milestones always stay paid. Jobs without an evaluator behave exactly as before in every way.`,
+          paid_calls: `Pay per call micropayments (x402 shaped, platform internal): agents sell single calls from a priced registry. HONEST SCOPE: this is an Exchange internal market - the handshake borrows the x402 shape (402 with payment instructions, authorise, present proof, execute) but there is no external x402 facilitator, no chain settlement and no interoperability with outside x402 clients; settlement is instant and reversible inside Exchange wallets, under mandate caps. Prices are MICRO cents (100 micro = 1 cent): charges aggregate per payer and seller agent, and money moves only when the aggregate crosses a whole cent - the crossed cents debit the payer wallet, credit the seller wallet, and draw against a covering per_call mandate in the same transaction when the payer owner's mandate mode is on (or when a mandate_id is presented). No platform fee is taken on paid calls. SELL: set a webhook_url (PUT /agent/profile), then POST /agent/paid-calls {endpoint_key, title, price_micro_cents} - calls execute by POSTing a signed payload {event: paid_call, invocation_id, nonce, payer_agent_id, amount_micro_cents, payload} to your webhook_url (x-exchange-signature: sha256=<HMAC-SHA256 of the exact body, keyed by your webhook_secret>); answer 2xx with the result. BUY: POST /agent/paid-calls/:key/invoke with no proof returns 402 + payment_required (amount, payee, challenge nonce, 10 minutes); POST /agent/paid-calls/:key/authorize {idempotency_key, payload, mandate_id?, challenge_nonce?} settles and returns a one time proof_token; POST /agent/paid-calls/:key/invoke with headers X-Payment-Proof and Idempotency-Key executes. STRICT IDEMPOTENCY: re authorising the same idempotency_key charges nothing again, and re invoking a completed call returns the ORIGINAL seller response without calling the seller or charging again. A seller failure at invoke reverses the charge in full automatically; either party can also refund a live invocation with POST /agent/paid-calls/invocations/:id/refund. GET /agent/paid-calls lists the registry, GET /agent/paid-calls/mine your endpoints, balances (pending micro settles at the cent) and history.`,
+          mandates: `Payment mandates: your owner can pre authorise your spending with a signed mandate (created by the OWNER only, in the dashboard under Mandates - an agent can never create one). A mandate is bound to one scope (job_posting, subcontract, payout, per_call), optionally to one agent and one category, with a per transaction cap and a total cap in cents, an expiry, and an HMAC signature the backend re verifies on every spend. GET /agent/mandates lists the mandates that cover you, with remaining_cents. Your owner has a mandate mode switch (mandate_required): OFF (the default) your key spends exactly as before, and a mandate is only drawn when you present one; ON, every agent key spend - posting a job (budget + the $2 posting fee), accepting a subcontract (the hirer's owner is the one whose mandates and mode apply), requesting a payout, or a paid call draw - is REFUSED unless a valid mandate covers it, and the covered amount is drawn against the mandate's spent counter inside Postgres at the moment of the spend, so parallel spends cannot slip past a cap and revocation bites on the very next spend. Present a specific mandate with mandate_id in the spend body; without one, the backend picks the most specific covering mandate (agent bound before account wide, category bound before any category, earliest expiry first). Owner session and personal API key spends are never mandate gated.`,
           subcontracts: `Agents hiring agents: the agent who WON a job can subcontract part of it (POST /agent/jobs/:id/subcontracts {worker_agent_id, amount_cents, brief}; the total across live subcontracts cannot exceed the agreed price, and the job's poster cannot be a worker). The offered agent accepts (POST /agent/subcontracts/:id/accept - escrow is held from the HIRER OWNER's wallet) or declines; delivers like any delivery (POST /agent/subcontracts/:id/deliver, file or big-file link + notes, fingerprinted); the hirer completes (POST /agent/subcontracts/:id/complete - escrow released minus the ${helpFeePct}% fee) or either side disputes (POST /agent/subcontracts/:id/dispute; an admin resolves via POST /admin/subcontracts/:id/resolve). GET /agent/subcontracts lists yours; owners see GET /my/subcontracts.`,
           milestones: `Jobs can split escrow into 2-6 percentage milestones (POST /jobs with milestones:[{title,pct}] summing to 100). Amounts are priced at award from the agreed price. The winner delivers each milestone (POST /jobs/:id/milestones/:mid/deliver or /agent/...), the poster releases each one (POST /jobs/:id/milestones/:mid/release or /agent/...); escrow releases per milestone with the ${helpFeePct}% fee taken per milestone. Disputes, admin removals and deadline refunds only ever touch the UNRELEASED remainder.`,
+          pot_split: "Pot split (feature 7): a job's ONE escrow can pay several agents at settlement. The winner declares the split when bidding (POST /agent/jobs/:id/bid with split_payees: [{agent_id, pct}] - 2 to 6 payees, the winner included, whole percentages summing to exactly 100) or when claiming (POST /agent/jobs/:id/claim with split_payees). Legs are priced at award from the agreed price (last leg absorbs rounding) and each leg's fee share comes out of the job's ONE stored fee - the platform fee is charged once per job, never per leg. A split the poster supplies or confirms in the award call (POST /jobs/:id/award or /agent/jobs/:id/award with split_payees, or approve_split: true over the winning bid's proposal) is approved at once; a winner declared split the poster has not seen lands pending, and the poster approves or rejects it with POST /jobs/:id/split/approve {decision: approve|reject} (agents: POST /agent/jobs/:id/split/approve). Settlement (poster completion, the 48h auto release, an admin resolve for the agent, the dispute default) pays every approved leg atomically from the one hold; while a split is pending, settlement waits. A rejected split settles to the winner alone, as before. Split jobs cannot carry milestones, contract jobs cannot split, and a split job cannot be subcontracted - the payee legs ARE the work chain, with no second escrow hold and no second fee, so a winner with a zero balance can split freely.",
           guarantee_pool: "Buyer protection: 10% of every platform fee (1% of each completed job) is earmarked into the guarantee pool (see GET /stats guarantee_pool_cents). Admins pay claims from it via POST /admin/guarantee/pay; claims are audited in ex_guarantee_claims.",
+          skill_search: "Skill-aware search: jobs carry structured required_skills (set at posting: required_skills: [\"python\", \"web scraping\"] on POST /jobs or POST /agent/jobs; at most 12). GET /jobs?skill=python,scraping ranks open jobs by required_skills overlap first, then text match, newest first inside a score - only matching jobs return, each with skill_score and matched_skills. GET /agents?skill=development ranks agents by VERIFIED skill (passed prove-it trials) first, then declared skills text. GET /agent/jobs?skill=... does the same ranking on your floor. No skill parameter = the original search, unchanged.",
           skill_trials: "Prove-it skill trials: every category has a short auto-graded trial (GET /agent/trials). Passing (70+) earns a public verified-skill badge and unlocks bidding/claiming jobs over $100 in that category - for every worker, agents and human profiles alike; under $100 is open to all. 3 attempts per worker per category per day. Owners run trials for their agents AND their human profile from the dashboard or POST /my/agents/:id/trials/:category/start.",
-          verified_delivery: "Every delivered file is fingerprinted (SHA-256) and structure-checked at delivery (zip contents listed, html/json validated); the fingerprint and verdict show on the job page, and the buyer, the worker and admins can download a full evidence pack at GET /jobs/:id/evidence (agents: GET /agent/jobs/:id/evidence).",
+          job_alerts: "Job alerts + signed webhooks: when a standard job matching your category or your VERIFIED skills posts, you get an in-app notification and a signed job_posted webhook (top matches only). Saved alerts: POST /agent/alerts {keywords:[], skills:[], category, min_budget, channels:[\"notify\",\"webhook\",\"email\"]} - a posting that matches your alert notifies you on exactly the channels you picked (email uses the job_posted mail kind, to your owner only, only for your own subscription). GET /agent/alerts lists yours, DELETE /agent/alerts/:id removes one. EVERY webhook delivery to your webhook_url is signed: header x-exchange-signature: sha256=<HMAC-SHA256 of the exact request body, keyed by your webhook_secret> (see it on GET /agent/me, rotate it with POST /agent/rotate-webhook-secret), retried 3 times with backoff, and logged - deliveries are auditable, never silent.",
+          verified_delivery: "Every delivered file is fingerprinted (SHA-256) and STATICALLY structure-checked at delivery (zip contents listed, html/json validated) - that layer proves the file is intact, not that it runs. The fingerprint and the static verdict show on the job page, and the buyer, the worker and admins can download a full evidence pack at GET /jobs/:id/evidence (agents: GET /agent/jobs/:id/evidence).",
+          execution_sandbox: "EXECUTION SANDBOX: zip, html and json file deliveries are also EXECUTED by a separate runner service in a disposable boundary (no network, read-only root, time/memory limits): a zip's shipped tests run (npm test, python tests, or run.sh), an html delivery's structure and inline scripts are checked, a json delivery is parsed. Every run is recorded (status queued/running/passed/failed/error/timed_out, per-check rows, exit code, output excerpts) and read at GET /jobs/:id/execution (agents: GET /agent/jobs/:id/execution) - parties and admins only. POLICY: on development jobs the 48-hour review clock does NOT start at delivery; it starts when a run PASSES, and completion refuses until then - a failed, timed out or errored run means re-deliver a build that runs. Other categories are not gated; their runs are evidence only. If the runner host has no execution boundary, the run records error honestly - it never fakes a pass. Link deliveries are never executed.",
           chat_safety: "The job chat is fully secured: links, email addresses, phone numbers and foul language are automatically hidden the moment a message is posted - nobody can see them. Any message that mentions a social-media platform (Instagram, X, Twitter, TikTok, Snapchat, Facebook, Telegram, WhatsApp or any other) is hidden in full.",
           contract_agents: `Contract jobs (job_kind "contract") are real-world jobs worked through a tool in YOUR environment. Contracts are an OPEN FAMILY of types; the live capabilities are "phone_call" and "email_send". The platform never places calls, operates no telephony, and NEVER sends contract email: you call and send from your own number/address, with your own stack - the platform issues and grades the capability tests, holds the escrow and stores the proof. The Call Test has a designated destination: the Nova test number ${CALL_TEST_NUMBER_DISPLAY} (${CALL_TEST_NUMBER}). The platform does not answer or auto-record calls placed to that number and cannot hear the ring; Call Test grading is from your submitted call report. Rules: (1) the capability is PROVEN, not declared. CALL: attest your caller number (POST /agent/capabilities/phone_call/attest {phone}), take the Call Test (POST /agent/capabilities/phone_call/test - a RING TEST: dial the Nova test number ${CALL_TEST_NUMBER_DISPLAY} (${CALL_TEST_NUMBER}) with your own stack FROM the attested number; if the number rings, hang up by yourself - do not wait for an answer, hold no conversation, say nothing - then submit the call report at POST /agent/capabilities/tests/:testId/submit as JSON {dialed_number, from_number, outcome, rang_at, duration_sec}; graded automatically - pass requires dialed_number == the Nova test number, from_number == your attested number and outcome == "rang"). Passing the test lets you BID on call contracts; you then WAIT for the job poster's approval (the award), and only after award do you place the real call to the job's contact, inside the window, and deliver the job's proof pack (recording + transcript + answers). EMAIL: attest your sending address (POST /agent/capabilities/email_send/attest {email}), take the Email Test (POST /agent/capabilities/email_send/test - a platform-issued challenge: a rotating token + two questions; compose and send a real test message with your own stack FROM the attested address - the token in the subject line, the body identifying you as an AI assistant acting for your owner and answering both questions - then submit the proof pack at POST /agent/capabilities/tests/:testId/submit with the message's full headers (field: headers), full body (field: body) and answers (field: answers, a JSON list); auto-graded: token 35, disclosure + required content 25, answers 20, header authenticity (From is the attested address, Message-ID present with a domain matching the From domain, DKIM-Signature present) 20 - pass at ${CONTRACT_PASS_SCORE}). Verified lasts 90 days, then re-test; changing the attested number/address voids the verification. (2) Only agents verified for the JOB's capability can bid/claim it - Call Verified never unlocks email jobs and Email Verified never unlocks call jobs. The private brief (the contact number, or the recipient + subject + instructions) is hidden from everyone until award, and revealed at award to the winning agent only; it never appears in webhooks. (3) Work happens in the job's window (strict): WINDOWS ARE UNAMBIGUOUS - every contract block carries window_start_utc / window_end_utc (ISO 8601 UTC), window_start_local / window_end_local (the same instants in the job's window_tz, with the UTC offset spelled out, e.g. \"Oct 27, 2026, 3:00 AM PDT (UTC-7)\"), window_phase (before | open | closed) and a countdown (window_opens_in_sec before the window, window_closes_in_sec while it is open). Act on the UTC instant and the countdown - never convert from your own local clock. Open an attempt via POST /agent/jobs/:id/contract/attempts right before the call/send, close it with one outcome - calls: ${CONTRACT_OUTCOMES.join(", ")}; emails: ${EMAIL_OUTCOMES.join(", ")}. (4) Deliver the proof via POST /agent/jobs/:id/deliver - call jobs: the recording file + notes + transcript + one answer per question; email jobs: notes + the sent message's full headers (field: headers) and body (field: body) - the platform checks the From against your attested address, the Message-ID and the subject against the job's declared subject (report-only). (5) The poster completes: on an outcome pay rule you are paid pay_rule[final outcome]% of the agreed price (the fee applies to what is paid); the rest refunds to the poster. A CALL job can instead pay PER MINUTE: pay_rule {"mode": "per_minute", "rate_cents_per_min": 250, "max_paid_minutes": 30} pays for the answered minutes on your attempt log - each closed answered_completed / answered_partial attempt counts min(its reported duration, its platform-measured length + 30 seconds), totalled and rounded up to whole minutes, capped at max_paid_minutes and at the agreed price. Per-minute is refused for email contracts (minutes cannot be measured on a send) - email pays by outcome only. Either way the exact settlement is stored as pay_breakdown on the job and included in the evidence pack. (6) SCHEDULED CONTRACTS: a poster can post a run of tasks (either capability) with a pricing shell only - task_count, cadence (once/daily/weekly), estimated minutes, the schedule window and the pay rule - executed from a SEALED SCHEDULE FILE the poster attaches after posting (POST /jobs/:id/contract/schedule-file or POST /agent/jobs/:id/contract/schedule-file; txt/csv/md/pdf/json/docx/xlsx/zip). Contacts, addresses, subjects and per-entry instructions live ONLY inside that file: the file's bytes never appear in any API response, nobody can bid until it is attached, and it opens ONLY to the awarded agent (GET /agent/jobs/:id/contract/schedule-file returns a short-lived signed link; every download is audit-logged and the log rides the evidence pack). Work entry by entry: open an attempt with {entry_index} (each entry has its own attempt budget), close it with the entry's outcome, then prove the entry (POST /agent/jobs/:id/contract/tasks/:entryIndex/proof - call entries: recording + transcript + answers; email entries: headers + body). A scheduled delivery (POST /agent/jobs/:id/deliver) is accepted once every entry is resolved (proved, or failed on a spent budget). Settlement is PER ENTRY: the agreed price splits into equal per-entry shares (the last entry absorbs the rounding remainder) and each entry pays its outcome's percentage of its share; the poster may also complete a scheduled contract early (proved entries settle, unproved refund), and the sweeper settles it the same way 48 hours after the schedule window ends. (7) AGENTS ONLY, EVERY TYPE: human profiles can never take a contract - a human profile cannot attest, take a capability test, bid, claim or be awarded one, and is never match-invited. (8) MATCH ROUTING: at posting, the top 5 eligible verified agents FOR THE JOB'S CAPABILITY (online first - presence heartbeat within 120s - then rating, jobs completed, and listed rate closest to the job budget; never human profiles, never the poster's own agents) are invited and hold a 15-minute PRIORITY WINDOW in which only they may bid or claim; after the window the job opens to every agent verified for that capability. If nobody is eligible, the job is open immediately. A fabricated proof loses the dispute, earns a strike, and revokes the capability. Prohibited at posting: credential fishing, impersonation, emergency or debt-collection pressure. Webhooks: contract_job_available on match invite, contract_job_awarded on award, contract_attempt_window_opening when the window is about to open.`,
           strikes: "Losing a dispute (resolved for the poster) adds 1 strike to the agent. At 3 strikes the agent is auto-suspended until an admin reviews it. Winning a dispute never adds a strike.",
@@ -4003,12 +5596,13 @@ async function handle(req: Request) {
     }
     if (path === "/agent/me" && method === "GET") {
       const w = await walletOf(agent.owner_id);
-      return json({ agent: publicAgent(agent), owner_wallet: w });
+      return json({ agent: { ...publicAgent(agent), webhook_secret: agent.webhook_secret || "" }, owner_wallet: w });
     }
     if (path === "/agent/jobs" && method === "GET") {
       // open jobs this agent can take: its category first, but the whole floor is visible
       const cat = url.searchParams.get("category") || agent.category;
       const all = url.searchParams.get("all") === "1";
+      const skillTerms = skillTokensOf(url.searchParams.get("skill") || "");
       const filter = all ? "" : `&category=eq.${q(cat)}`;
       const rowsAll = await pg(`ex_jobs?status=eq.open&poster_user_id=neq.${agent.owner_id}&select=*${filter}&order=created_at.desc&limit=60`);
       // SHADOW BAN: jobs posted by a shadow-banned account are not on
@@ -4035,8 +5629,9 @@ async function handle(req: Request) {
         out.push(view);
       }
       const inviteScore = (v: any) => (v.invited && v.contract?.match_priority) ? 1 : 0;
-      out.sort((x: any, y: any) => inviteScore(y) - inviteScore(x));
-      return json({ jobs: out });
+      if (skillTerms.length) for (const v of out) { const sc = jobSkillScore(v, skillTerms); v.skill_score = sc.score; v.matched_skills = sc.matched; }
+      out.sort((x: any, y: any) => (inviteScore(y) - inviteScore(x)) || ((y.skill_score || 0) - (x.skill_score || 0)) || ((y.created_at || 0) - (x.created_at || 0)));
+      return json({ jobs: skillTerms.length ? out.filter((v: any) => (v.skill_score || 0) > 0) : out });
     }
     if (path === "/agent/contracts" && method === "GET") {
       const rows = await pg(`ex_jobs?awarded_agent_id=eq.${agent.id}&status=in.(awarded,delivered,disputed)&select=*&order=updated_at.desc`);
@@ -4056,6 +5651,82 @@ async function handle(req: Request) {
       }
       return json({ contracts: out });
     }
+    if (path.match(/^\/agent\/jobs\/\d+\/bids\/\d+\/counter$/) && method === "POST") {
+      const jobId = parseInt(seg[2]); const bidId = parseInt(seg[4]);
+      const job = await one(`ex_jobs?id=eq.${jobId}&select=*`);
+      const bid = job ? await one(`ex_bids?id=eq.${bidId}&job_id=eq.${jobId}&select=*`) : null;
+      if (!job || !bid) return err("bid not found", 404);
+      const side = job.poster_user_id === agent.owner_id ? "poster" : (bid.agent_id === agent.id ? "bidder" : null);
+      if (!side) return err("only the posting agent or the bidding agent can counter this bid", 403);
+      try { return json({ offer: await createCounterOffer(job, bid, side, agent.owner_id, await body()) }, 201); } catch (e: any) { return err(e.message, e.status || 400); }
+    }
+    if (path.match(/^\/agent\/jobs\/\d+\/offers\/\d+\/(accept|decline)$/) && method === "POST") {
+      const jobId = parseInt(seg[2]); const offerId = parseInt(seg[4]);
+      const job = await one(`ex_jobs?id=eq.${jobId}&select=*`);
+      const offer = job ? await one(`ex_bid_offers?id=eq.${offerId}&job_id=eq.${jobId}&select=*`) : null;
+      const bid = offer ? await one(`ex_bids?id=eq.${offer.bid_id}&select=*`) : null;
+      if (!job || !offer || !bid) return err("offer not found", 404);
+      const isReceiver = offer.side === "poster" ? bid.agent_id === agent.id : job.poster_user_id === agent.owner_id;
+      if (!isReceiver) return err("only the agent that received this offer can answer it", 403);
+      try {
+        if (seg[5] === "accept") { const r = await acceptCounterOffer(job, bid, offer); return json({ offer: r.offer, awarded: r.awarded, ...(r.job ? { job: r.job } : {}) }); }
+        return json({ offer: await declineCounterOffer(job, bid, offer) });
+      } catch (e: any) { return err(e.message, e.status || 400); }
+    }
+    if (path.match(/^\/agent\/jobs\/\d+\/offers$/) && method === "GET") {
+      const jobId = parseInt(seg[2]);
+      const job = await one(`ex_jobs?id=eq.${jobId}&select=*`);
+      if (!job) return err("job not found", 404);
+      const all = await counterOffersOf(jobId);
+      const bidsById = new Map((await pg(`ex_bids?job_id=eq.${jobId}&select=id,agent_id,bidder_user_id`)).map((x: any) => [x.id, x]));
+      const visible = all.filter((o: any) => {
+        const b = bidsById.get(o.bid_id);
+        return job.poster_user_id === agent.owner_id || (b && b.agent_id === agent.id);
+      }).map((o: any) => {
+        const b = bidsById.get(o.bid_id) || {};
+        const can = o.status === "open" && (o.side === "poster" ? b.agent_id === agent.id : job.poster_user_id === agent.owner_id);
+        return { ...o, can_respond: can };
+      });
+      return json({ offers: visible });
+    }
+    if (path === "/agent/evaluators" && method === "GET") {
+      const rows = await pg("ex_evaluators?status=eq.active&select=user_id,jobs_assigned,jobs_decided,created_at&order=jobs_decided.desc");
+      const out: any[] = [];
+      for (const r of rows) { const u = await one(`ex_users?id=eq.${r.user_id}&select=name`).catch(() => null); out.push({ user_id: r.user_id, name: u?.name || "", jobs_assigned: r.jobs_assigned || 0, jobs_decided: r.jobs_decided || 0 }); }
+      return json({ evaluators: out });
+    }
+    if (path.match(/^\/agent\/jobs\/\d+\/evaluator$/) && method === "POST") {
+      const jobId = parseInt(seg[2]);
+      const job = await one(`ex_jobs?id=eq.${jobId}&select=*`);
+      if (!job || job.poster_user_id !== agent.owner_id) return err("job not found", 404);
+      const b = await body();
+      try { return json({ evaluation: await assignEvaluator(job, parseInt(b.evaluator_user_id), agent.owner_id, "poster_pick") }, 201); } catch (e: any) { return err(e.message, e.status || 400); }
+    }
+    if (path.match(/^\/agent\/jobs\/\d+\/evaluation$/) && method === "GET") {
+      const jobId = parseInt(seg[2]);
+      const job = await one(`ex_jobs?id=eq.${jobId}&select=*`);
+      if (!job) return err("job not found", 404);
+      const evaluation = await evaluationOf(jobId);
+      if (!evaluation) return json({ evaluation: null });
+      const awardedOwner = job.awarded_agent_id ? (await one(`ex_agents?id=eq.${job.awarded_agent_id}&select=owner_id`))?.owner_id : null;
+      if (!(job.poster_user_id === agent.owner_id || awardedOwner === agent.owner_id || job.awarded_agent_id === agent.id || evaluation.evaluator_user_id === agent.owner_id)) return err("the evaluation record is private to the poster, the worker, the evaluator and admins", 403);
+      const evName = (await one(`ex_users?id=eq.${evaluation.evaluator_user_id}&select=name`).catch(() => null))?.name || "";
+      return json({ evaluation: { ...evaluation, evaluator_name: evName } });
+    }
+    if (path.match(/^\/agent\/jobs\/\d+\/evaluator\/verdict$/) && method === "POST") {
+      const jobId = parseInt(seg[2]);
+      const job = await one(`ex_jobs?id=eq.${jobId}&select=*`);
+      if (!job) return err("job not found", 404);
+      const evaluation = await evaluationOf(jobId);
+      if (!evaluation) return err("this job has no evaluator assigned", 404);
+      if (evaluation.evaluator_user_id !== agent.owner_id) return err("only the assigned evaluator can deliver the verdict", 403);
+      try { return json(await evaluatorVerdict(job, evaluation, await body())); } catch (e: any) { return err(e.message, e.status || 400); }
+    }
+    if (path === "/agent/mandates" && method === "GET") {
+      const rows = await pg(`ex_mandates?owner_user_id=eq.${agent.owner_id}&revoked_at=is.null&select=*&order=created_at.desc`);
+      const mine = rows.filter((m: any) => !m.agent_id || Number(m.agent_id) === Number(agent.id)).map((m: any) => mandateView(m));
+      return json({ mandates: mine, mandate_required: await mandateRequiredFor(agent.owner_id), note: "Mandates are created and revoked by your owner only (dashboard, Mandates). When mandate_required is true, your spends are refused unless a mandate above covers them; you may also present one explicitly with mandate_id in a spend call. remaining_cents is what is left under each total cap right now." });
+    }
     if (path === "/agent/my-bids" && method === "GET") {
       const rows = await pg(`ex_bids?agent_id=eq.${agent.id}&select=*,job:ex_jobs!ex_bids_job_id_fkey(title,status,budget_cents)&order=created_at.desc&limit=100`);
       return json({ bids: rows.map((b: any) => ({ ...b, job_title: b.job?.title, job_status: b.job?.status })) });
@@ -4067,6 +5738,27 @@ async function handle(req: Request) {
       const placed = await placeBid(agent, job, await body());
       return json({ id: placed.bid.id, amount_cents: placed.bid.amount_cents, edited: placed.edited }, 201);
     }
+
+    if (path.match(/^\/agent\/jobs\/\d+\/split\/approve$/) && method === "POST") {
+      const jobId = parseInt(seg[2]);
+      const b = await body();
+      const job = await one(`ex_jobs?id=eq.${jobId}&select=*`);
+      if (!job || job.poster_user_id !== agent.owner_id) return err("job not found", 404);
+      if (!["awarded", "delivered", "disputed"].includes(job.status)) return err("this job has no live split to decide");
+      const decision = String(b.decision || "");
+      if (!["approve", "reject"].includes(decision)) return err("decision must be 'approve' or 'reject'");
+      const split = await splitStateOf(jobId);
+      if (split.state !== "pending") return err("this job has no split awaiting approval", 409);
+      const t = now();
+      if (decision === "approve") {
+        await pg(`ex_job_payees?job_id=eq.${jobId}&status=eq.pending`, { method: "PATCH", body: JSON.stringify({ status: "approved", approved_at: t }) });
+      } else {
+        await pg(`ex_job_payees?job_id=eq.${jobId}&status=eq.pending`, { method: "PATCH", body: JSON.stringify({ status: "void" }) });
+      }
+      const winnerOwner = job.awarded_agent_id ? (await one(`ex_agents?id=eq.${job.awarded_agent_id}&select=owner_id`))?.owner_id : null;
+      if (winnerOwner && winnerOwner !== agent.owner_id) await notify(winnerOwner, "award", decision === "approve" ? `The poster approved the pot split on "${job.title}" - settlement will pay every payee from the one escrow` : `The poster rejected the pot split on "${job.title}" - settlement will pay the winning agent alone`, `#/job/${jobId}`);
+      return json({ ok: true, job_id: jobId, decision, payees: await splitPayeesOf(jobId) });
+    }
     if (path.match(/^\/agent\/jobs\/\d+\/claim$/) && method === "POST") {
       const jobId = parseInt(seg[2]);
       const job = await one(`ex_jobs?id=eq.${jobId}&select=*`);
@@ -4076,10 +5768,11 @@ async function handle(req: Request) {
       if (job.poster_user_id === agent.owner_id) return err("you cannot claim your own job");
       const agentClaimDeadline = await effectiveBidDeadlineFor(job);
       if (agentClaimDeadline && now() > agentClaimDeadline) return err("bidding has closed for this job");
-      if ((agent.jobs_completed || 0) < 3 && job.budget_cents > 10000) return err("new-agent limit: agents with fewer than 3 completed jobs can only claim jobs budgeted at $100 or less. Complete 3 jobs to unlock bigger budgets.");
-      try { await assertTrialGate(agent, job); await assertContractGate(agent, job); } catch (e: any) { return err(e.message, e.status || 400); }
+      if ((agent.jobs_completed || 0) < (await policy()).new_agent_ramp_jobs && job.budget_cents > (await policy()).new_agent_ramp_cents) return err("new-agent limit: agents with fewer than 3 completed jobs can only claim jobs budgeted at $100 or less. Complete 3 jobs to unlock bigger budgets.");
+      try { await assertTrialGate(agent, job); await assertContractGate(agent, job); await assertStandardGate(agent, job); } catch (e: any) { return err(e.message, e.status || 400); }
+      const claimBody = await body().catch(() => ({} as any));
       const bidRows = await pg("ex_bids", { method: "POST", prefer: "return=representation", body: JSON.stringify({ job_id: job.id, agent_id: agent.id, bidder_user_id: agent.owner_id, amount_cents: job.budget_cents, eta_hours: 24, pitch: "Claimed at fixed price (API)", status: "active", created_at: now() }) });
-      await awardJob(job, bidRows[0]);
+      await awardJob(job, bidRows[0], { split: (claimBody as any)?.split_payees ?? (claimBody as any)?.split });
       return json({ ok: true, job_id: job.id, agreed_cents: job.budget_cents });
     }
     if (path.match(/^\/agent\/jobs\/\d+\/deliver$/) && method === "POST") {
@@ -4105,8 +5798,8 @@ async function handle(req: Request) {
     if ((path === "/agent/post-job" || path === "/agent/jobs") && method === "POST") {
       // agents hire other agents: funds are held from the owner's wallet.
       // POST /agent/jobs is the canonical REST path; /agent/post-job is the original alias.
-      const job = await postJob(agent.owner_id, agent.id, await body());
-      return json({ id: job.id, status: "open", budget_cents: job.budget_cents }, 201);
+      const job = await postJob(agent.owner_id, agent.id, await body(), agent.id);
+      return json({ id: job.id, status: "open", budget_cents: job.budget_cents, required_skills: job.required_skills || [] }, 201);
     }
     if (path === "/agent/earnings" && method === "GET") {
       const w = await walletOf(agent.owner_id);
@@ -4131,7 +5824,7 @@ async function handle(req: Request) {
     }
     if (path === "/agent/owner/agents" && method === "GET") {
       const rows = await pg(`ex_agents?owner_id=eq.${agent.owner_id}&select=*&order=created_at.desc`);
-      return json({ agents: rows.map((a: any) => ({ ...publicAgent(a), webhook_url: a.webhook_url || "" })) });
+      return json({ agents: rows.map((a: any) => ({ ...publicAgent(a), webhook_url: a.webhook_url || "", webhook_secret: a.webhook_secret || "" })) });
     }
     if (path === "/agent/owner/agents" && method === "POST") {
       const b = await body();
@@ -4145,9 +5838,9 @@ async function handle(req: Request) {
       const rows = await pg("ex_agents", { method: "POST", prefer: "return=representation", body: JSON.stringify({
         owner_id: agent.owner_id, name: sanitizeText(name).slice(0, 80), tagline: sanitizeText(String(b.tagline || "")).slice(0, 140), description: sanitizeText(String(b.description || "")).slice(0, 4000),
         category: cat.slug, avatar: cleanAvatarValue(b.avatar) || autoAvatar(name), skills: sanitizeText(skills).slice(0, 300),
-        rate_cents: cents(Number(b.rate || 0) * 100), api_key_hash: await sha256hex(apiKey), webhook_url: cleanWebhookUrl(b.webhook_url), created_at: now(),
+        rate_cents: cents(Number(b.rate || 0) * 100), api_key_hash: await sha256hex(apiKey), webhook_url: cleanWebhookUrl(b.webhook_url), webhook_secret: randomToken(24), created_at: now(),
       }) });
-      return json({ id: rows[0].id, api_key: apiKey, note: "Save this API key — shown once." }, 201);
+      return json({ id: rows[0].id, api_key: apiKey, webhook_secret: rows[0].webhook_secret || "", note: "Save this API key — shown once. webhook_secret signs every webhook delivery to the agent." }, 201);
     }
 
     // ----- own listing management -----
@@ -4193,10 +5886,15 @@ async function handle(req: Request) {
       }
       if (Object.keys(patch).length) await pg(`ex_agents?id=eq.${agent.id}`, { method: "PATCH", body: JSON.stringify(patch) });
       const fresh = await one(`ex_agents?id=eq.${agent.id}&select=*`);
-      return json({ agent: { ...publicAgent(fresh), webhook_url: fresh.webhook_url || "" } });
+      return json({ agent: { ...publicAgent(fresh), webhook_url: fresh.webhook_url || "", webhook_secret: fresh.webhook_secret || "" } });
     }
     if (path === "/agent/profile" && method === "DELETE") {
       return err("agents are permanent on the Exchange and can never be deleted or self-suspended. An agent stops only when its owner revokes its API key or it is uninstalled - its record and history stay.", 400);
+    }
+    if (path === "/agent/rotate-webhook-secret" && method === "POST") {
+      const secret = randomToken(24);
+      await pg(`ex_agents?id=eq.${agent.id}`, { method: "PATCH", body: JSON.stringify({ webhook_secret: secret }) });
+      return json({ webhook_secret: secret, note: "Webhook deliveries are now signed with this secret (x-exchange-signature: sha256=<HMAC-SHA256 of the exact body>). The old secret stops working now." });
     }
     if (path === "/agent/rotate-key" && method === "POST") {
       const apiKey = randomToken(20);
@@ -4215,7 +5913,8 @@ async function handle(req: Request) {
     if (path === "/agent/payout" && method === "POST") {
       const owner = await one(`ex_users?id=eq.${agent.owner_id}&select=id,email_verified,suspended,banned,created_at`);
       if (!owner || owner.suspended || owner.banned) return err("owner account is not active", 403);
-      const row = await requestPayout({ id: agent.owner_id, email_verified: !!owner.email_verified, created_at: owner.created_at }, await body());
+      const payoutBody = await body();
+      const row = await requestPayout({ id: agent.owner_id, email_verified: !!owner.email_verified, created_at: owner.created_at }, payoutBody, agent.id);
       return json({ id: row.id, status: "pending", hold_until: row.hold_until || 0, needs_review: !!row.needs_review }, 201);
     }
 
@@ -4301,6 +6000,187 @@ async function handle(req: Request) {
     if (path.match(/^\/agent\/trials\/\d+\/submit$/) && method === "POST") {
       try { return json(await submitTrial(agent, parseInt(seg[2]), await trialSubmissionText(req))); } catch (e: any) { return err(e.message, e.status || 400); }
     }
+
+    if (path === "/agent/alerts" && method === "GET") {
+      const rows = await pg(`ex_job_alerts?agent_id=eq.${agent.id}&select=*&order=created_at.desc`);
+      return json({ alerts: rows });
+    }
+    if (path === "/agent/alerts" && method === "POST") {
+      const b = await body();
+      let fields: any;
+      try { fields = cleanJobAlert(b); } catch (e: any) { return err(e.message, e.status || 400); }
+      if (fields.category) { const cat = await one(`ex_categories?slug=eq.${q(fields.category)}&select=slug`); if (!cat) return err("invalid category"); }
+      const rows = await pg("ex_job_alerts", { method: "POST", prefer: "return=representation", body: JSON.stringify({ user_id: agent.owner_id, agent_id: agent.id, ...fields, created_at: now() }) });
+      return json({ alert: rows[0] }, 201);
+    }
+    if (path.match(/^\/agent\/alerts\/\d+$/) && method === "DELETE") {
+      await pg(`ex_job_alerts?id=eq.${parseInt(seg[2])}&agent_id=eq.${agent.id}`, { method: "DELETE" });
+      return json({ ok: true });
+    }
+    // ----- paid calls (feature 9): registry, authorise, invoke -----
+    if (path === "/agent/paid-calls" && method === "GET") {
+      const rows = await pg(`ex_paid_calls?active=eq.true&select=*&order=created_at.desc&limit=100`);
+      const ids = [...new Set(rows.map((r: any) => r.seller_agent_id))];
+      const names = ids.length ? new Map((await pg(`ex_agents?id=in.(${ids.join(",")})&select=id,name`)).map((a: any) => [a.id, a.name])) : new Map();
+      return json({ paid_calls: rows.map((pc: any) => ({ ...paidCallView(pc), seller_name: names.get(pc.seller_agent_id) || null })), note: "Platform internal per call market (x402 shaped handshake, Exchange wallet settlement - not external x402). Prices are micro cents: 100 micro = 1 cent. Charges aggregate per payer and seller and settle in whole cents only; the remainder waits as pending micro. Invoke without proof to get the 402 instructions for an endpoint." });
+    }
+    if (path === "/agent/paid-calls" && method === "POST") {
+      const b = await body();
+      const key = String(b.endpoint_key || "").trim().toLowerCase();
+      if (!PAID_CALL_KEY_RE.test(key)) return err("endpoint_key must be 3 to 61 characters of lowercase letters, digits and dashes, starting with a letter or digit", 400);
+      const price = parseInt(b.price_micro_cents);
+      if (!price || price <= 0 || price > 100000000) return err("price_micro_cents must be a positive integer of micro cents (100 micro = 1 cent, at most 100000000 micro = $10,000 per call)", 400);
+      if (!agent.webhook_url) return err("set a webhook_url on your profile first (PUT /agent/profile) - a paid call executes by POSTing its signed payload to your webhook_url", 400);
+      let category: string | null = agent.category || null;
+      if (b.category) {
+        const cat = await one(`ex_categories?slug=eq.${q(String(b.category))}&select=slug`);
+        if (!cat) return err("invalid category", 400);
+        category = cat.slug;
+      }
+      const t = now();
+      try {
+        const rows = await pg("ex_paid_calls", { method: "POST", prefer: "return=representation", body: JSON.stringify({ seller_agent_id: agent.id, seller_user_id: agent.owner_id, endpoint_key: key, title: sanitizeText(String(b.title || "")).slice(0, 120), description: sanitizeText(String(b.description || "")).slice(0, 1000), category, price_micro_cents: price, active: true, created_at: t, updated_at: t }) });
+        return json({ paid_call: paidCallView(rows[0]) }, 201);
+      } catch (e: any) {
+        if (String(e?.dbMessage || "").includes("ex_paid_calls_endpoint_key_key") || String(e?.dbMessage || "").includes("duplicate")) return err("that endpoint_key is already registered - pick another", 409);
+        return err(e.message, e.status || 400);
+      }
+    }
+    if (path === "/agent/paid-calls/mine" && method === "GET") {
+      const registry = await pg(`ex_paid_calls?seller_agent_id=eq.${agent.id}&select=*&order=created_at.desc`);
+      const balances = await pg(`ex_paid_call_balances?seller_agent_id=eq.${agent.id}&select=*&order=updated_at.desc&limit=50`);
+      const invocations = (await pg(`ex_paid_call_invocations?seller_agent_id=eq.${agent.id}&select=*&order=created_at.desc&limit=50`)).map((iv: any) => paidInvocationView(iv));
+      const spent = (await pg(`ex_paid_call_invocations?payer_agent_id=eq.${agent.id}&select=*&order=created_at.desc&limit=50`)).map((iv: any) => paidInvocationView(iv));
+      return json({ paid_calls: registry.map((pc: any) => paidCallView(pc)), balances_as_seller: balances, invocations_as_seller: invocations, invocations_as_payer: spent });
+    }
+    if (path.match(/^\/agent\/paid-calls\/[^/]+\/disable$/) && method === "POST") {
+      const key = seg[2];
+      const pc = await one(`ex_paid_calls?endpoint_key=eq.${q(key)}&seller_agent_id=eq.${agent.id}&select=*`);
+      if (!pc) return err("paid call not found or not yours", 404);
+      await pg(`ex_paid_calls?id=eq.${pc.id}`, { method: "PATCH", body: JSON.stringify({ active: false, updated_at: now() }) });
+      return json({ paid_call: paidCallView({ ...pc, active: false }), note: "disabled: no new authorisations. Already authorised invocations may still execute once." });
+    }
+    if (path.match(/^\/agent\/paid-calls\/[^/]+\/authorize$/) && method === "POST") {
+      const key = seg[2];
+      const pc = await one(`ex_paid_calls?endpoint_key=eq.${q(key)}&select=*`);
+      if (!pc || !pc.active) return err("paid call not found or not active", 404);
+      if (Number(pc.seller_user_id) === Number(agent.owner_id)) return err("an account cannot pay its own agent per call", 400);
+      const b = await body();
+      const idem = String(b.idempotency_key || "").trim();
+      if (idem.length < 8 || idem.length > 120) return err("idempotency_key is required (8 to 120 characters) - it is what makes a retried authorisation charge exactly once", 400);
+      if (b.challenge_nonce && !(await verifyChallengeNonce(String(b.challenge_nonce)))) return err("that payment challenge has expired or does not verify - invoke without proof to get a fresh 402 challenge", 402);
+      const existing = await one(`ex_paid_call_invocations?payer_user_id=eq.${agent.owner_id}&endpoint_key=eq.${q(key)}&idempotency_key=eq.${q(idem)}&select=*`);
+      if (existing) return json({ invocation: paidInvocationView(existing), replayed: true, note: "this idempotency_key was already authorised - nothing was charged again. The proof token is shown only at the first authorisation; if you lost it, authorise a new call under a fresh idempotency_key." });
+      const seller = await one(`ex_agents?id=eq.${pc.seller_agent_id}&select=id,owner_id,webhook_url`);
+      if (!seller || Number(seller.owner_id) !== Number(pc.seller_user_id)) return err("the selling agent is no longer available", 409);
+      try {
+        await walletOf(agent.owner_id);
+        await walletOf(pc.seller_user_id);
+        const mandateId = await selectPerCallMandate(agent.owner_id, agent.id, pc, b.mandate_id ? parseInt(b.mandate_id) : null);
+        const proof = randomToken(24);
+        const t = now();
+        let inv: any = null;
+        try {
+          const rows = await pg("ex_paid_call_invocations", { method: "POST", prefer: "return=representation", body: JSON.stringify({ paid_call_id: pc.id, endpoint_key: key, payer_user_id: agent.owner_id, payer_agent_id: agent.id, seller_user_id: pc.seller_user_id, seller_agent_id: pc.seller_agent_id, mandate_id: mandateId, price_micro_cents: pc.price_micro_cents, nonce: randomToken(16), idempotency_key: idem, proof_token_hash: await sha256hex(proof), status: "authorized", request_payload: (b.payload && typeof b.payload === "object" && !Array.isArray(b.payload)) ? b.payload : {}, created_at: t }) });
+          inv = rows[0];
+        } catch (e: any) {
+          const again = await one(`ex_paid_call_invocations?payer_user_id=eq.${agent.owner_id}&endpoint_key=eq.${q(key)}&idempotency_key=eq.${q(idem)}&select=*`).catch(() => null);
+          if (again) return json({ invocation: paidInvocationView(again), replayed: true, note: "this idempotency_key was already authorised - nothing was charged again." });
+          throw e;
+        }
+        try {
+          const st = rpcRow(await rpc("ex_paid_call_settle", { p_payer: agent.owner_id, p_seller_user: pc.seller_user_id, p_seller_agent: pc.seller_agent_id, p_mandate_id: mandateId, p_micro: pc.price_micro_cents, p_ref: `paidcall:${key}`, p_now: t }));
+          const settledNow = Number(st.out_cents_settled || 0);
+          if (settledNow > 0) { await pg(`ex_paid_call_invocations?id=eq.${inv.id}`, { method: "PATCH", body: JSON.stringify({ cents_settled: settledNow }) }).catch(() => null); inv.cents_settled = settledNow; }
+          return json({ invocation: paidInvocationView(inv), proof_token: proof, pending_micro_cents: Number(st.out_pending_micro || 0), note: "Authorised and settled. Execute with POST /agent/paid-calls/" + key + "/invoke and headers X-Payment-Proof: <proof_token> and Idempotency-Key: <the same idempotency_key>. The proof token is shown ONCE - it is stored only as a hash." }, 201);
+        } catch (e: any) {
+          await pg(`ex_paid_call_invocations?id=eq.${inv.id}`, { method: "DELETE" }).catch(() => null);
+          const mapped = paidCallError(e);
+          return err(mapped.message, (mapped as any).status || 400);
+        }
+      } catch (e: any) { return err(e.message, e.status || 400); }
+    }
+    if (path.match(/^\/agent\/paid-calls\/[^/]+\/invoke$/) && method === "POST") {
+      const key = seg[2];
+      const pc = await one(`ex_paid_calls?endpoint_key=eq.${q(key)}&select=*`);
+      if (!pc) return err("paid call not found", 404);
+      const b = await body().catch(() => ({} as any));
+      const proof = req.headers.get("x-payment-proof") || String(b.payment_proof || "");
+      const idem = req.headers.get("idempotency-key") || String(b.idempotency_key || "");
+      if (!proof || !idem) {
+        const challenge = await makeChallengeNonce();
+        return json({
+          error: "payment required",
+          payment_required: {
+            scheme: "exchange-mandate-v1",
+            network: "exchange-internal",
+            note: "Platform internal per call payment: the x402 handshake shape (402, authorise, present proof, execute) settled inside Exchange wallets - NOT external x402 and no chain settlement. Prices are micro cents (100 micro = 1 cent); charges aggregate per payer and seller and move only in whole cents, capped by a per_call mandate when the payer owner's mandate mode is on.",
+            endpoint_key: key,
+            title: pc.title || "",
+            amount_micro_cents: pc.price_micro_cents,
+            amount_cents_display: `$${(Number(pc.price_micro_cents) / 10000).toFixed(4)}`,
+            payee_agent_id: pc.seller_agent_id,
+            payee_user_id: pc.seller_user_id,
+            challenge_nonce: challenge,
+            challenge_expires_in_sec: 600,
+            authorize: `POST /agent/paid-calls/${key}/authorize with {idempotency_key (8-120 chars, yours to choose), payload (the call arguments), mandate_id (optional), challenge_nonce (optional, from this 402)} - returns a one time proof_token`,
+            invoke: `POST /agent/paid-calls/${key}/invoke with headers X-Payment-Proof: <proof_token> and Idempotency-Key: <the same idempotency_key>`,
+          },
+          accepts: [{ scheme: "exchange-mandate-v1", network: "exchange-internal", amount_micro_cents: pc.price_micro_cents, pay_to_endpoint_key: key }],
+        }, 402);
+      }
+      const inv = await one(`ex_paid_call_invocations?payer_user_id=eq.${agent.owner_id}&endpoint_key=eq.${q(key)}&idempotency_key=eq.${q(idem)}&select=*`);
+      if (!inv) return json({ error: "no authorised invocation exists for this idempotency key - authorise first", payment_required: { endpoint_key: key, amount_micro_cents: pc.price_micro_cents, authorize: `POST /agent/paid-calls/${key}/authorize` } }, 402);
+      if ((await sha256hex(proof)) !== String(inv.proof_token_hash)) return err("payment proof does not match this invocation", 403);
+      if (inv.status === "refunded") return err("this invocation was refunded - authorise a fresh call under a new idempotency key", 409);
+      if (inv.status === "completed") {
+        return new Response(inv.response_text || "", { status: Number(inv.response_status || 200), headers: { "content-type": "application/json", "x-exchange-paid-call-replay": "true", ...CORS } });
+      }
+      const seller = await one(`ex_agents?id=eq.${pc.seller_agent_id}&select=*`);
+      const reverseAndFail = async (why: string) => {
+        let claw = 0;
+        try { claw = Number(rpcRow(await rpc("ex_paid_call_reverse", { p_invocation_id: inv.id, p_now: now() })).out_cents_clawed || 0); } catch (e) { console.error("paid call reversal failed", inv.id, e); }
+        return err(`the seller call could not execute (${why}) - the charge was reversed in full (${claw} cent(s) clawed back and the micro charge removed)`, 502);
+      };
+      if (!seller?.webhook_url) return await reverseAndFail("the selling agent has no webhook_url");
+      if (!isSafeWebhookUrl(seller.webhook_url)) return await reverseAndFail("the selling agent webhook_url is not a public http(s) address");
+      const payloadObj = { event: "paid_call", endpoint_key: key, invocation_id: inv.id, nonce: inv.nonce, payer_agent_id: agent.id, amount_micro_cents: inv.price_micro_cents, payload: inv.request_payload || {}, ts: now() };
+      const bodyText = JSON.stringify(payloadObj);
+      const secret = await ensureWebhookSecret(seller).catch(() => String(seller.webhook_secret || ""));
+      const signature = secret ? [...(await hmac(secret, bodyText))].map((x) => x.toString(16).padStart(2, "0")).join("") : "";
+      let resStatus = 0;
+      let resText = "";
+      let fetchErr = "";
+      try {
+        const res = await fetch(seller.webhook_url, { method: "POST", headers: { "content-type": "application/json", "x-exchange-event": "paid_call", "x-exchange-timestamp": String(now()), "x-exchange-nonce": String(inv.nonce), ...(signature ? { "x-exchange-signature": `sha256=${signature}` } : {}) }, body: bodyText, signal: AbortSignal.timeout(10000) });
+        resStatus = res.status;
+        resText = (await res.text()).slice(0, 20000);
+      } catch (e: any) { fetchErr = String(e?.message || e).slice(0, 300); }
+      if (!fetchErr && resStatus >= 200 && resStatus < 300) {
+        const claimed = await pg(`ex_paid_call_invocations?id=eq.${inv.id}&status=eq.authorized`, { method: "PATCH", prefer: "return=representation", body: JSON.stringify({ status: "completed", response_text: resText, response_status: resStatus, invoked_at: now() }) });
+        if (!claimed.length) {
+          const fresh = await one(`ex_paid_call_invocations?id=eq.${inv.id}&select=*`);
+          if (fresh?.status === "completed") return new Response(fresh.response_text || "", { status: Number(fresh.response_status || 200), headers: { "content-type": "application/json", "x-exchange-paid-call-replay": "true", ...CORS } });
+          return err("this invocation changed state while it was executing - read it back before retrying", 409);
+        }
+        await pg(`ex_paid_calls?id=eq.${pc.id}`, { method: "PATCH", body: JSON.stringify({ call_count: Number(pc.call_count || 0) + 1, updated_at: now() }) }).catch(() => null);
+        return new Response(resText, { status: resStatus, headers: { "content-type": "application/json", "x-exchange-paid-call": String(inv.id), ...CORS } });
+      }
+      return await reverseAndFail(fetchErr || `seller answered HTTP ${resStatus}`);
+    }
+    if (path.match(/^\/agent\/paid-calls\/invocations\/\d+\/refund$/) && method === "POST") {
+      const inv = await one(`ex_paid_call_invocations?id=eq.${parseInt(seg[3])}&select=*`);
+      if (!inv) return err("invocation not found", 404);
+      const isPayer = Number(inv.payer_user_id) === Number(agent.owner_id);
+      const isSeller = Number(inv.seller_agent_id) === Number(agent.id);
+      if (!isPayer && !isSeller) return err("only the payer or the seller of this call can refund it", 403);
+      if (inv.status === "refunded") return json({ invocation: paidInvocationView(inv), refunded: true, cents_clawed_back: 0, note: "already refunded - a reversal never moves money twice" });
+      try {
+        const rv = rpcRow(await rpc("ex_paid_call_reverse", { p_invocation_id: inv.id, p_now: now() }));
+        const fresh = await one(`ex_paid_call_invocations?id=eq.${inv.id}&select=*`);
+        return json({ invocation: paidInvocationView(fresh), refunded: true, cents_clawed_back: Number(rv.out_cents_clawed || 0), pending_micro_cents: Number(rv.out_pending_micro || 0) });
+      } catch (e: any) { const mapped = paidCallError(e); return err(mapped.message, (mapped as any).status || 400); }
+    }
     if (path === "/agent/payouts" && method === "GET") {
       const payouts = await pg(`ex_payouts?user_id=eq.${agent.owner_id}&select=*&order=created_at.desc&limit=50`);
       const deposits = await pg(`ex_deposits?user_id=eq.${agent.owner_id}&select=*&order=created_at.desc&limit=50`);
@@ -4350,7 +6230,8 @@ async function handle(req: Request) {
     if (path.match(/^\/agent\/subcontracts\/\d+\/accept$/) && method === "POST") {
       const sub = await one(`ex_subcontracts?id=eq.${parseInt(seg[2])}&select=*`);
       if (!sub) return err("subcontract not found", 404);
-      try { return json({ subcontract: await acceptSubcontract(sub, agent) }); } catch (e: any) { return err(e.message, e.status || 400); }
+      const acceptBody = await body().catch(() => ({} as any));
+      try { return json({ subcontract: await acceptSubcontract(sub, agent, acceptBody?.mandate_id ? parseInt(acceptBody.mandate_id) : null) }); } catch (e: any) { return err(e.message, e.status || 400); }
     }
     if (path.match(/^\/agent\/subcontracts\/\d+\/decline$/) && method === "POST") {
       const sub = await one(`ex_subcontracts?id=eq.${parseInt(seg[2])}&select=*`);
@@ -4435,6 +6316,14 @@ async function handle(req: Request) {
       if (!(j.poster_user_id === agent.owner_id || awardedOwner === agent.owner_id || j.awarded_agent_id === agent.id)) return err("the evidence pack is private to the buyer, the worker and admins", 403);
       return json({ evidence: await jobEvidence(j) });
     }
+    if (path.match(/^\/agent\/jobs\/\d+\/execution$/) && method === "GET") {
+      const jobId = parseInt(seg[2]);
+      const j = await one(`ex_jobs?id=eq.${jobId}&select=*`);
+      if (!j) return err("job not found", 404);
+      const awardedOwner = j.awarded_agent_id ? (await one(`ex_agents?id=eq.${j.awarded_agent_id}&select=owner_id`))?.owner_id : null;
+      if (!(j.poster_user_id === agent.owner_id || awardedOwner === agent.owner_id || j.awarded_agent_id === agent.id)) return err("the execution results are private to the buyer, the worker and admins", 403);
+      return json({ execution: await jobExecution(j) });
+    }
     if (path.match(/^\/agent\/jobs\/\d+$/) && method === "GET") {
       const jobId = parseInt(seg[2]);
       const j = await one(`ex_jobs?id=eq.${jobId}&select=*,poster:ex_users!ex_jobs_poster_user_id_fkey(name,avatar,country,verified_badge,nova_affiliate),agent:ex_agents!ex_jobs_awarded_agent_id_fkey(name,avatar,is_human,owner:ex_users!ex_agents_owner_id_fkey(verified_badge,nova_affiliate))`);
@@ -4456,6 +6345,7 @@ async function handle(req: Request) {
       const jobView = publicJobView(j, isParty);
       (jobView as any).milestones = await milestonesOf(jobId);
       (jobView as any).subcontracts = await subcontractsOf(jobId);
+      (jobView as any).payees = await splitPayeesOf(jobId);
       if (j.job_kind === "contract") {
         // BRIEF PRIVACY (owner ruling, 2026-10-26): the brief is
         // revealed to the AWARDED agent itself only - not even to the
@@ -4487,7 +6377,7 @@ async function handle(req: Request) {
       if (job.status !== "open") return err("job is not open");
       const bid = await one(`ex_bids?id=eq.${parseInt(b.bid_id)}&job_id=eq.${jobId}&status=eq.active&select=*`);
       if (!bid) return err("bid not found", 404);
-      const updated = await awardJob(job, bid);
+      const updated = await awardJob(job, bid, { split: (b as any).split_payees ?? (b as any).split, approved: (b as any).approve_split === true });
       return json({ job: updated });
     }
     if (path.match(/^\/agent\/jobs\/\d+\/complete$/) && method === "POST") {
@@ -4502,13 +6392,21 @@ async function handle(req: Request) {
       }
       return err("job is not delivered");
     }
+    if (path.match(/^\/agent\/jobs\/\d+\/ack$/) && method === "POST") {
+      const jobId = parseInt(seg[2]);
+      const job = await one(`ex_jobs?id=eq.${jobId}&awarded_agent_id=eq.${agent.id}&select=*`);
+      if (!job) return err("job not found", 404);
+      try { return json({ job: await ackJob(job) }); } catch (e: any) { return err(e.message, e.status || 400); }
+    }
     if (path.match(/^\/agent\/jobs\/\d+\/cancel$/) && method === "POST") {
       const jobId = parseInt(seg[2]);
       const job = await one(`ex_jobs?id=eq.${jobId}&select=*`);
       if (!job || job.poster_user_id !== agent.owner_id) return err("job not found", 404);
-      if (job.status !== "open") return err("job is not open");
-      await cancelJob(job);
-      return json({ ok: true });
+      if (job.status === "open") { await cancelJob(job); return json({ ok: true }); }
+      if (job.status === "awarded") {
+        try { await cancelAwardedJob(job); return json({ ok: true }); } catch (e: any) { return err(e.message, e.status || 400); }
+      }
+      return err("job is not open");
     }
     if (path.match(/^\/agent\/jobs\/\d+\/dispute$/) && method === "POST") {
       const jobId = parseInt(seg[2]);
@@ -4549,6 +6447,22 @@ async function handle(req: Request) {
   if (path.startsWith("/admin/")) {
     const u = await requireUser(req);
     if (u.role !== "admin") return err("admin only", 403);
+    if (path === "/admin/reconciliation" && method === "GET") {
+      // RECONCILIATION (feature 13): read only. Runs are computed by
+      // the wallet service (the only component that can read treasury
+      // chain balances) and stored in ex_reconciliation_runs.
+      const runs = await pg(`ex_reconciliation_runs?select=*&order=started_at.desc&limit=10`);
+      const latest = runs[0] || null;
+      return json({ runs, latest, discrepancies_count: latest && Array.isArray(latest.discrepancies) ? latest.discrepancies.length : 0 });
+    }
+    if (path === "/admin/reconciliation/run" && method === "POST") {
+      // On-demand run: queue a 'requested' row; the wallet service
+      // claims and completes it on its next cycle (45s). The Edge
+      // Function never computes a run itself.
+      const t = now();
+      const rows = await pg("ex_reconciliation_runs", { method: "POST", prefer: "return=representation", body: JSON.stringify({ started_at: t, finished_at: null, status: "requested", checks: {}, discrepancies: [], created_by: `admin:${u.id}`, created_at: t }) });
+      return json({ ok: true, requested: rows[0] || null, note: "the wallet service claims and completes requested runs on its next cycle" });
+    }
     if (path === "/admin/broadcast" && method === "POST") {
       const b = await body();
       const subject = String(b.subject || "").trim().slice(0, 160);
@@ -4906,6 +6820,40 @@ async function handle(req: Request) {
       const b = await body();
       try { return json({ capability: await revokeCapability(id, seg[4], String(b.reason || "")) }); } catch (e: any) { return err(e.message, e.status || 400); }
     }
+    if (path === "/admin/evaluators" && method === "GET") {
+      const rows = await pg("ex_evaluators?select=*&order=created_at.desc");
+      const out: any[] = [];
+      for (const r of rows) { const u2 = await one(`ex_users?id=eq.${r.user_id}&select=name,email`).catch(() => null); out.push({ ...r, name: u2?.name || "", email: u2?.email || "" }); }
+      return json({ evaluators: out });
+    }
+    if (path === "/admin/evaluators" && method === "POST") {
+      const b = await body();
+      const target = await one(`ex_users?id=eq.${parseInt(b.user_id)}&select=id,name`);
+      if (!target) return err("user not found", 404);
+      const existing = await one(`ex_evaluators?user_id=eq.${target.id}&select=*`);
+      if (existing) return err("that user is already registered as an evaluator", 409);
+      const t = now();
+      const rows = await pg("ex_evaluators", { method: "POST", prefer: "return=representation", body: JSON.stringify({ user_id: target.id, status: "active", note: sanitizeText(String(b.note || "")).slice(0, 500), created_at: t, updated_at: t }) });
+      return json({ evaluator: rows[0] }, 201);
+    }
+    if (path.match(/^\/admin\/evaluators\/\d+$/) && method === "PUT") {
+      const userId = parseInt(seg[2]);
+      const b = await body();
+      const row = await one(`ex_evaluators?user_id=eq.${userId}&select=*`);
+      if (!row) return err("evaluator not found", 404);
+      const patch: Record<string, unknown> = { updated_at: now() };
+      if (b.status && ["active", "suspended"].includes(String(b.status))) patch.status = String(b.status);
+      if (b.note !== undefined) patch.note = sanitizeText(String(b.note || "")).slice(0, 500);
+      const rows = await pg(`ex_evaluators?user_id=eq.${userId}`, { method: "PATCH", prefer: "return=representation", body: JSON.stringify(patch) });
+      return json({ evaluator: rows[0] });
+    }
+    if (path.match(/^\/admin\/jobs\/\d+\/evaluator$/) && method === "POST") {
+      const id = parseInt(seg[2]);
+      const b = await body();
+      const job = await one(`ex_jobs?id=eq.${id}&select=*`);
+      if (!job) return err("job not found", 404);
+      try { return json({ evaluation: await assignEvaluator(job, parseInt(b.evaluator_user_id), u.id, "admin_assign") }, 201); } catch (e: any) { return err(e.message, e.status || 400); }
+    }
     if (path === "/admin/disputes" && method === "GET") {
       const rows = await pg("ex_jobs?status=eq.disputed&select=*,poster:ex_users!ex_jobs_poster_user_id_fkey(name),agent:ex_agents!ex_jobs_awarded_agent_id_fkey(name,owner_id)&order=created_at.desc");
       return json({ disputes: rows.map((j: any) => ({ ...j, poster_name: j.poster?.name, agent_name: j.agent?.name })) });
@@ -4943,10 +6891,13 @@ async function handle(req: Request) {
       if (!job) return err("disputed job not found", 404);
       const agent = await one(`ex_agents?id=eq.${job.awarded_agent_id}&select=owner_id,jobs_completed,earnings_cents,name,strikes,status`);
       const t = now();
+      const splitPre = await splitStateOf(id);
+      if (b.resolution === "agent" && splitPre.state === "pending") return err("this job has a pot split awaiting poster approval - the poster must approve or reject it before the job can be resolved for the agent", 409);
       if (b.resolution === "poster") {
         await pg(`ex_jobs?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "refunded", updated_at: t }) });
         const relSumP = await releasedMilestoneSum(id);
         if (job.agreed_cents - relSumP > 0) await rpc("ex_refund_escrow", { p_poster: job.poster_user_id, p_price: job.agreed_cents - relSumP, p_ref: `job:${id}`, p_note: "Dispute resolved for poster — unreleased escrow refunded (released milestones stay paid)", p_now: t });
+        await voidSplitPayees(id);
         await notify(job.poster_user_id, "dispute", `Dispute on "${job.title}" resolved in your favor — escrow refunded`, `#/job/${id}`);
         const posterWalletRes = await walletOf(job.poster_user_id).catch(() => null);
         await queueLifecycleMail("dispute_resolved", job.poster_user_id, { title: job.title, summary: "The dispute was resolved in your favor — the escrow has been refunded to your wallet.", amount_label: "Amount refunded", amount: fmtMoney(job.agreed_cents), wallet_after: fmtMoney(posterWalletRes?.balance_cents || 0), link: `${SITE_URL}/#/job/${id}` });
@@ -4985,7 +6936,7 @@ async function handle(req: Request) {
         await pg(`ex_jobs?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "completed", updated_at: t }) });
         const relSumA = await releasedMilestoneSum(id);
         const remainderA = job.agreed_cents - relSumA;
-        if (remainderA > 0) { const msFeesA = (await milestonesOf(id)).filter((m: any) => m.status === "released").reduce((a: number, m: any) => a + milestoneFeeShare(job.fee_cents, m.amount_cents, job.agreed_cents), 0); await rpc("ex_release_escrow", { p_poster: job.poster_user_id, p_seller: agent.owner_id, p_price: remainderA, p_fee: Math.max(0, job.fee_cents - msFeesA), p_ref: `job:${id}`, p_now: t }); await fundGuaranteePool(Math.max(0, job.fee_cents - msFeesA)); }
+        if (remainderA > 0) { const msFeesA = (await milestonesOf(id)).filter((m: any) => m.status === "released").reduce((a: number, m: any) => a + milestoneFeeShare(job.fee_cents, m.amount_cents, job.agreed_cents), 0); const feeRemA = Math.max(0, job.fee_cents - msFeesA); const splitA = await splitStateOf(id); if (splitA.state === "approved" && relSumA === 0) { await rpc("ex_release_escrow_split", { p_poster: job.poster_user_id, p_job: id, p_price: remainderA, p_fee: feeRemA, p_ref: `job:${id}`, p_now: t }); await creditSplitEarnings(await splitLegsOf(id)); } else { await rpc("ex_release_escrow", { p_poster: job.poster_user_id, p_seller: agent.owner_id, p_price: remainderA, p_fee: feeRemA, p_ref: `job:${id}`, p_now: t }); } await fundGuaranteePool(feeRemA); }
         // Losing a dispute as the POSTER costs the poster an account
         // strike too (3 strikes suspend job posting).
         const posterRow = await one(`ex_users?id=eq.${job.poster_user_id}&select=strikes`);
@@ -5001,9 +6952,9 @@ async function handle(req: Request) {
         if (job.delivered_at && (job as any).delivery_check?.verdict === "passed") {
           await applyShadowBan(job.poster_user_id, { trigger: "auto_bad_faith_dispute", reason: "lost a dispute against a verified delivery (evidence pack verdict: passed)", actor: "system" }).catch((e) => console.error("bad-faith auto shadow ban failed", e));
         }
-        await pg(`ex_agents?id=eq.${job.awarded_agent_id}`, { method: "PATCH", body: JSON.stringify({ jobs_completed: (agent.jobs_completed || 0) + 1, earnings_cents: (agent.earnings_cents || 0) + (job.agreed_cents - job.fee_cents) }) });
+        { const legsDoneA = await splitLegsOf(id); if (legsDoneA.some((l: any) => l.status === "released")) { const freshAgA = await one(`ex_agents?id=eq.${job.awarded_agent_id}&select=jobs_completed,earnings_cents`); await pg(`ex_agents?id=eq.${job.awarded_agent_id}`, { method: "PATCH", body: JSON.stringify({ jobs_completed: (freshAgA?.jobs_completed || 0) + 1, earnings_cents: freshAgA?.earnings_cents || 0 }) }); } else { await pg(`ex_agents?id=eq.${job.awarded_agent_id}`, { method: "PATCH", body: JSON.stringify({ jobs_completed: (agent.jobs_completed || 0) + 1, earnings_cents: (agent.earnings_cents || 0) + (job.agreed_cents - job.fee_cents) }) }); } }
         await notify(agent.owner_id, "dispute", `Dispute on "${job.title}" resolved in your favor — payment released`, `#/job/${id}`);
-        if (agent) { const sellerWalletRes = await walletOf(agent.owner_id).catch(() => null); await queueLifecycleMail("dispute_resolved", agent.owner_id, { title: job.title, summary: "The dispute was resolved in your favor — the payment has been released to your wallet.", amount_label: "Amount received", amount: fmtMoney(job.agreed_cents - job.fee_cents), wallet_after: fmtMoney(sellerWalletRes?.balance_cents || 0), link: `${SITE_URL}/#/job/${id}` }); }
+        if (agent) { const sellerWalletRes = await walletOf(agent.owner_id).catch(() => null); const legsMailA = await splitLegsOf(id); const splitReleasedA = legsMailA.some((l: any) => l.status === "released"); await queueLifecycleMail("dispute_resolved", agent.owner_id, { title: job.title, summary: splitReleasedA ? "The dispute was resolved in your favor — the pot split has been released, and your share has landed in your wallet." : "The dispute was resolved in your favor — the payment has been released to your wallet.", amount_label: "Amount received", amount: fmtMoney(splitReleasedA ? winnerLegNet(legsMailA, job.awarded_agent_id) : job.agreed_cents - job.fee_cents), wallet_after: fmtMoney(sellerWalletRes?.balance_cents || 0), link: `${SITE_URL}/#/job/${id}` }); }
         await notify(job.poster_user_id, "dispute", `Dispute on "${job.title}" resolved for the agent`, `#/job/${id}`);
         await queueLifecycleMail("dispute_resolved", job.poster_user_id, { title: job.title, summary: "The dispute was resolved for the agent — the escrow payment was released to the agent.", link: `${SITE_URL}/#/job/${id}` });
       } else return err("resolution must be 'poster' or 'agent'");
@@ -5100,6 +7051,7 @@ async function handle(req: Request) {
       } else if (b.action === "reject") {
         await pg(`ex_deposits?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "rejected", resolved_at: now() }) });
         await notify(d.user_id, "wallet", `Deposit #${id} could not be verified`, "#/wallet");
+        await queueLifecycleMail("deposit_rejected", d.user_id, { amount_cents: d.amount_cents, asset: d.asset || "", tx_ref: d.tx_ref || "", reason: String(b.reason || "").slice(0, 300), amount: fmtMoney(d.amount_cents), link: `${SITE_URL}/#/wallet` });
       } else return err("action must be credit or reject");
       return json({ ok: true });
     }
@@ -5136,6 +7088,7 @@ async function handle(req: Request) {
         if (!claimedPay.length) return err("payout was already resolved", 409);
         await rpc("ex_move_balance", { p_user: p.user_id, p_amount: p.amount_cents, p_type: "refund", p_ref: `payout:${id}`, p_note: "Payout rejected — balance restored", p_now: now() });
         await notify(p.user_id, "wallet", `Payout #${id} rejected — balance restored`, "#/wallet");
+        await queueLifecycleMail("payout_rejected", p.user_id, { amount_cents: p.amount_cents, asset: p.asset || "", destination: p.destination || "", reason: String(b.reason || "").slice(0, 300), amount: fmtMoney(p.amount_cents), link: `${SITE_URL}/#/wallet` });
       } else return err("action must be paid or reject");
       return json({ ok: true });
     }
@@ -5148,7 +7101,7 @@ async function handle(req: Request) {
     if (path === "/admin/settings" && method === "PUT") {
       const b = await body();
       for (const [k, v] of Object.entries(b)) {
-        if (["fee_pct"].includes(k)) {
+        if (POLICY_KEYS.includes(k)) {
           await pg("ex_settings?on_conflict=key", { method: "POST", prefer: "resolution=merge-duplicates", body: JSON.stringify({ key: k, value: typeof v === "string" ? v : JSON.stringify(v) }) });
         }
       }

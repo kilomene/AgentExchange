@@ -45,7 +45,7 @@ export async function getUsdRate(asset) {
     const data = await fetchJson(`https://api.coinbase.com/v2/prices/${asset}-USD/spot`);
     const rate = String(data?.data?.amount || "");
     if (!/^\d+(\.\d+)?$/.test(rate)) throw new Error("coinbase returned no rate");
-    cache.set(asset, { rate, at: Date.now() });
+    cache.set(asset, { rate, source: "coinbase", at: Date.now() });
     return rate;
   } catch (e) { errors.push(e.message); }
   try {
@@ -54,8 +54,20 @@ export async function getUsdRate(asset) {
     const data = await fetchJson(`https://api.kraken.com/0/public/Ticker?pair=${query}`);
     const rate = String(data?.result?.[pair]?.c?.[0] || "");
     if (!/^\d+(\.\d+)?$/.test(rate)) throw new Error("kraken returned no rate");
-    cache.set(asset, { rate, at: Date.now() });
+    cache.set(asset, { rate, source: "kraken", at: Date.now() });
     return rate;
   } catch (e) { errors.push(e.message); }
   throw new Error(`no USD price available for ${asset}: ${errors.join("; ")}`);
+}
+// CONVERSION TRANSPARENCY (feature 15, 2026-12-03): same rate, plus the
+// provenance the caller must record on the money row. Stablecoins are
+// definitionally 1-to-1; volatile assets report whichever source the
+// shared cache last took the rate from (coinbase, or kraken on
+// fallback). Falls back to "unknown" only if the cache entry aged out
+// between the fetch and this read - the rate itself is unaffected.
+export async function getUsdRateWithSource(asset) {
+  if (asset === "USDT" || asset === "USDC") return { rate: "1", source: "fixed_1_to_1" };
+  const rate = await getUsdRate(asset);
+  const hit = cache.get(asset);
+  return { rate, source: hit?.source || "unknown" };
 }

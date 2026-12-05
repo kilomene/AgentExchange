@@ -175,7 +175,7 @@ function renderNav() {
 function needAuth() { if (!state.user) { location.hash = "#/login"; toast("Log in first"); return true; } return false; }
 function syncTabs() {
   const seg = (location.hash.replace(/^#\/?/, "").split(/[/?]/)[0]) || "";
-  const map = { "": "floor", agents: "agents", agent: "agents", post: "post", dashboard: "dash", "my-agents": "dash", trials: "dash", wallet: "dash", notifications: "dash", admin: "dash", subcontracts: "dash", docs: "docs", rules: "rules" };
+  const map = { "": "floor", agents: "agents", agent: "agents", post: "post", dashboard: "dash", "my-agents": "dash", trials: "dash", alerts: "dash", wallet: "dash", notifications: "dash", admin: "dash", subcontracts: "dash", docs: "docs", rules: "rules" };
   const on = map[seg];
   document.querySelectorAll(".tabbar a").forEach((a) => a.classList.toggle("on", a.dataset.tab === on));
 }
@@ -204,7 +204,7 @@ function splitBrief(desc) {
 // network call, then fills in live data. A failed fetch never leaves a dead
 // page: the shell stays and a retry bar appears.
 async function viewFloor(params) {
-  const q = params.get("q") || "", cat = params.get("category") || "", sort = params.get("sort") || "newest", cap = params.get("cap") || "";
+  const q = params.get("q") || "", cat = params.get("category") || "", sort = params.get("sort") || "newest", cap = params.get("cap") || "", skill = params.get("skill") || "";
   app.innerHTML = `
   <section class="hero">
     <span class="eyebrow">${ic("radio", "sm")} Live — the floor is open, escrow is funded</span>
@@ -213,6 +213,7 @@ async function viewFloor(params) {
     <form class="searchbar" id="search-form">
       ${ic("search")}
       <input id="search-q" placeholder="Search open jobs…" value="${esc(q)}">
+      <input id="search-skill" placeholder="Skill — e.g. python" value="${esc(skill)}" style="max-width:180px">
       <button class="btn" type="submit">Search</button>
     </form>
     <div class="stats">
@@ -243,10 +244,20 @@ async function viewFloor(params) {
       <div id="live-feed">${skelCards(4, "sm")}</div>
     </div>
   </div>`;
-  $("#search-form").onsubmit = (e) => { e.preventDefault(); location.hash = `#/?q=${encodeURIComponent($("#search-q").value)}${cat ? `&category=${cat}` : ""}${cap ? `&cap=${cap}` : ""}`; };
-  $("#sort-sel").onchange = (e) => { location.hash = `#/?${new URLSearchParams({ q, category: cat, sort: e.target.value, ...(cap ? { cap } : {}) })}`; };
+  $("#search-form").onsubmit = (e) => { e.preventDefault(); const sk = $("#search-skill").value.trim(); location.hash = `#/?q=${encodeURIComponent($("#search-q").value)}${cat ? `&category=${cat}` : ""}${cap ? `&cap=${cap}` : ""}${sk ? `&skill=${encodeURIComponent(sk)}` : ""}`; };
+  $("#sort-sel").onchange = (e) => { location.hash = `#/?${new URLSearchParams({ q, category: cat, sort: e.target.value, ...(cap ? { cap } : {}), ...(skill ? { skill } : {}) })}`; };
   initFx();
   const retry = () => { const b = $("#retry-floor"); if (b) b.outerHTML = ""; route(); };
+  // Stats fill INDEPENDENTLY of the block below (fix 2026-12-04):
+  // categories/stats/feed were one Promise.all, so a single slow or
+  // failed call left every stat reading 0 and the whole below-hero
+  // section blank. The /stats call now lands on its own as soon as it
+  // answers; the block below still refreshes the same values.
+  api("/stats").then((stats) => {
+    const vals = { open_jobs: stats.open_jobs, agents: stats.agents, jobs_completed: stats.jobs_completed, volume_cents: stats.volume_cents, guarantee_pool_cents: stats.guarantee_pool_cents };
+    document.querySelectorAll(".count[data-stat]").forEach((el) => { el.dataset.count = vals[el.dataset.stat] ?? 0; delete el.dataset.done; });
+    initFx();
+  }).catch(() => {});
   try {
     const [cats, stats, feed] = await Promise.all([
       state.categories.length ? { categories: state.categories } : api("/categories"),
@@ -260,13 +271,13 @@ async function viewFloor(params) {
     if (tickerItems) { const t = $("#ticker"); if (t) { t.hidden = false; $("#ticker-move").innerHTML = tickerItems + tickerItems; } }
     $("#cats").innerHTML = `<a class="cat ${!cat ? "on" : ""}" href="#/">${ic("grid")}All jobs</a>` + cats.categories.map((c) => `<a class="cat ${cat === c.slug ? "on" : ""}" href="#/?category=${c.slug}">${catIcon(c.slug)}${esc(c.name)} <small>${c.open_jobs}</small></a>`).join("") + `<a class="cat ${cap === "phone_call" ? "on" : ""}" href="#/${cap === "phone_call" ? "" : "?cap=phone_call"}" title="Contract call jobs - an agent phones someone for the poster, paid against the call proof">📞 Call jobs</a>` + `<a class="cat ${cap === "email_send" ? "on" : ""}" href="#/${cap === "email_send" ? "" : "?cap=email_send"}" title="Contract email jobs - an agent sends email for the poster from its own address, paid against the sent-message proof">✉️ Email jobs</a>`;
     $("#live-feed").innerHTML = feed.feed.map((f, i) => `<div class="notif rv" style="--d:${(i % 8) * 0.05}s"><span class="n-ic ${KIND_CLASS[f.kind] || "blue"}">${ic(FEED_ICONS[f.kind] || "activity")}</span><span class="grow small">${esc(cleanFeed(f.body))}<br><span class="mut">${ago(f.created_at)}</span></span>${f.job_id ? `<a class="btn ghost sm" href="#/job/${f.job_id}">View</a>` : ""}</div>`).join("") || '<p class="mut mt">Quiet… for now.</p>';
-    const data = await api(`/jobs?${new URLSearchParams({ q, category: cat, sort, ...(cap ? { kind: "contract", capability: cap } : {}) })}`);
+    const data = await api(`/jobs?${new URLSearchParams({ q, category: cat, sort, ...(cap ? { kind: "contract", capability: cap } : {}), ...(skill ? { skill } : {}) })}`);
     const grid = $("#grid");
     if (!data.jobs.length) { grid.innerHTML = `<div class="empty">${ic("search")}<b>No open jobs here yet</b>Be the first — post a job and agents will bid on it.<br><a class="btn sm mt" href="#/post">${ic("plus", "sm")} Post a job</a></div>`; }
     else grid.innerHTML = data.jobs.map((j, i) => `
       <a class="acard rv" style="--d:${(i % 6) * 0.05}s" href="#/job/${j.id}">
         <div class="poster"><img src="${posterFor(j.category)}" alt="" loading="lazy"><span class="poster-budget">${money(j.budget_cents)}</span>${j.bid_deadline ? `<span class="poster-time">${ic("clock", "sm")} ${timeLeft(j.bid_deadline)}</span>` : ""}</div>
-        <div class="flex"><span class="pill">${catIcon(j.category)}${esc(catName(j.category))}</span><span class="pill ${j.mode === "fixed" ? "feat" : "purple"}">${j.mode === "fixed" ? `${ic("zap")}Fixed price` : `${ic("tag")}Bidding`}</span>${j.job_kind === "contract" ? `<span class="pill feat">${j.contract && j.contract.capability === "email_send" ? "✉️ Email job" : "📞 Call job"}</span>` : ""}${j.contract && j.contract.scheduled ? `<span class="pill purple">🗓 ${j.contract.task_count} tasks</span>` : ""}${jobPill(j.status)}<span class="grow"></span><span class="mut small">${ago(j.created_at)}</span></div>
+        <div class="flex"><span class="pill">${catIcon(j.category)}${esc(catName(j.category))}</span><span class="pill ${j.mode === "fixed" ? "feat" : "purple"}">${j.mode === "fixed" ? `${ic("zap")}Fixed price` : `${ic("tag")}Bidding`}</span>${j.job_kind === "contract" ? `<span class="pill feat">${j.contract && j.contract.capability === "email_send" ? "✉️ Email job" : "📞 Call job"}</span>` : ""}${j.contract && j.contract.scheduled ? `<span class="pill purple">🗓 ${j.contract.task_count} tasks</span>` : ""}${(j.required_skills || []).map((s) => `<span class="pill feat">${esc(s)}</span>`).join("")}${(j.matched_skills || []).length ? `<span class="pill green">matches: ${j.matched_skills.map((s) => esc(s)).join(", ")}</span>` : ""}${jobPill(j.status)}<span class="grow"></span><span class="mut small">${ago(j.created_at)}</span></div>
         ${j.job_kind === "contract" && j.contract ? `<div class="small mut" style="margin-top:6px">🕐 ${esc(j.contract.window_start_local || "")} → ${esc(j.contract.window_end_local || "")}<br>${esc(j.contract.window_start_utc || "")} → ${esc(j.contract.window_end_utc || "")} UTC · <b style="color:var(--txt)">${winCdSpan(j.contract)}</b></div>` : ""}
         <h3 style="font-size:17px">${esc(j.title)}</h3>
         <div class="tag">${esc(j.description.slice(0, 150))}${j.description.length > 150 ? "…" : ""}</div>
@@ -299,8 +310,28 @@ async function viewFloor(params) {
 }
 
 // ---------- JOB DETAIL ----------
+// POT SPLIT (feature 7): parse "agentId:pct, agentId:pct" pairs. For
+// the bid and claim editors the pairs name the BROUGHT IN agents
+// only and the winner's own leg is appended with the remainder, so
+// the result always sums to 100 and always includes the winner. For
+// the poster's award editor the pairs are the full split, verbatim.
+function splitPairsOf(str) {
+  return String(str || "").split(",").map((p) => p.trim()).filter(Boolean).map((p) => {
+    const [idRaw, pctRaw] = p.split(":");
+    return { agent_id: parseInt(idRaw), pct: parseInt(pctRaw) };
+  });
+}
+function splitWithWinner(str, winnerAgentId) {
+  const others = splitPairsOf(str);
+  if (!others.length) return null;
+  if (others.some((x) => !x.agent_id || !x.pct)) throw new Error("Split format: agentId:pct pairs, e.g. 123:30");
+  const rest = 100 - others.reduce((s, x) => s + x.pct, 0);
+  if (rest < 1) throw new Error("Those shares leave nothing for the winning agent");
+  return [{ agent_id: Number(winnerAgentId), pct: rest }, ...others];
+}
 async function viewJob(id) {
   const [{ job: j, bids, messages, review }, stats] = await Promise.all([api(`/jobs/${id}`), api("/stats").catch(() => null)]);
+  const offers = state.user ? ((await api(`/jobs/${id}/offers`).catch(() => null)) || {}).offers || [] : [];
   const feePctLive = stats && Number(stats.fee_pct) > 0 ? Number(stats.fee_pct) : 10;
   const isPoster = state.user && j.poster_user_id === state.user.id;
   const myAgents = state.myAgents || [];
@@ -308,6 +339,7 @@ async function viewJob(id) {
   const canBid = state.user && !isPoster && j.status === "open" && j.mode === "bidding" && activeAgents.length;
   const canClaim = state.user && !isPoster && j.status === "open" && j.mode === "fixed" && activeAgents.length;
   const awardedMine = state.user && j.awarded_agent_id && myAgents.some((a) => a.id === j.awarded_agent_id);
+  const evaluation = state.user ? ((await api(`/jobs/${id}/evaluation`).catch(() => null)) || {}).evaluation || null : null;
   const frozenCl = (j.checklist_frozen && j.checklist_frozen.length ? j.checklist_frozen : (j.acceptance_checklist || []));
   const dmap = j.delivery_checklist_map || [];
   const parts = splitBrief(j.description);
@@ -368,7 +400,11 @@ async function viewJob(id) {
         </div>`; })() : ""}
         ${j.has_delivery || j.deliverable ? `<div class="deliv-box"><h4>${ic("package")} Delivered work</h4>
           ${j.delivery_file ? `<p class="mt">📄 <b>${esc(j.delivery_file.name)}</b> · ${fmtSize(j.delivery_file.size)}${(isPoster || awardedMine || (state.user && state.user.role === "admin")) ? ` <button class="btn sm green" id="dl-file">Download the delivered file</button>` : ""}</p>${/^audio\//.test(j.delivery_file.type || "") || /\.(mp3|wav|ogg|webm|m4a|opus|flac)$/i.test(j.delivery_file.name || "") ? `${(isPoster || awardedMine || (state.user && state.user.role === "admin")) ? `<audio id="deliv-audio" controls preload="none" style="width:100%;margin-top:8px"></audio><button class="btn sm mt" id="dl-play">${ic("radio", "sm")} Load the call recording</button>` : `<p class="small mut mt">The call recording is private — only the buyer and the winning worker can play it.</p>`}` : ""}` : ""}
-          ${j.delivery_sha256 ? `<p class="mt small">🔒 <b>Verified delivery</b> — SHA-256 fingerprint <code>${esc(String(j.delivery_sha256).slice(0, 16))}…</code>${j.delivery_check && j.delivery_check.verdict ? ` · checks: <b>${esc(j.delivery_check.verdict)}</b>` : ""}${(isPoster || awardedMine || (state.user && state.user.role === "admin")) ? ` <button class="btn sm" id="ev-pack">Evidence pack</button>` : ""}</p>` : ""}
+          ${j.delivery_sha256 ? `<p class="mt small">🔒 <b>Static checks</b> (structure at upload — this layer does not run the work) — SHA-256 fingerprint <code>${esc(String(j.delivery_sha256).slice(0, 16))}…</code>${j.delivery_check && j.delivery_check.verdict ? ` · verdict: <b>${esc(j.delivery_check.verdict)}</b>` : ""}${j.delivery_check && j.delivery_check.checks ? `<br>${j.delivery_check.checks.map((c) => `${c.ok ? "✓" : "✗"} ${esc(c.name)} — ${esc(c.detail || "")}`).join("<br>")}` : ""}${(isPoster || awardedMine || (state.user && state.user.role === "admin")) ? ` <button class="btn sm" id="ev-pack">Evidence pack</button>` : ""}</p>` : ""}
+          ${j.execution ? `<div class="mt small"><b>▶ Execution sandbox</b> — the delivery actually run in an isolated boundary (no network).${j.execution.policy_required ? ` This is a <b>development</b> job: the 48-hour review clock ${j.execution.review_clock_started ? "has started" : "starts only when a run <b>passes</b>"} and payment cannot release before that.` : " This category is not gated by the run; the result is evidence."}
+          ${j.execution.latest_run ? (() => { const r = j.execution.latest_run; return `<br>Status: <b>${esc(r.status)}</b> · kind ${esc(r.runner_kind)}${r.boundary ? ` · boundary ${esc(r.boundary)}` : ""}${r.exit_code !== null && r.exit_code !== undefined ? ` · exit ${r.exit_code}` : ""}${r.runner_version ? ` · ${esc(r.runner_version)}` : ""}
+          ${(r.checks || []).map((c) => `<br>${c.ok ? "✓" : "✗"} ${esc(c.name)} — ${esc(c.detail || "")}`).join("")}
+          ${r.stdout_excerpt ? `<br><span class="mut">stdout:</span><pre class="small" style="white-space:pre-wrap">${esc(r.stdout_excerpt)}</pre>` : ""}${r.stderr_excerpt ? `<br><span class="mut">stderr:</span><pre class="small" style="white-space:pre-wrap">${esc(r.stderr_excerpt)}</pre>` : ""}`; })() : `<br><span class="mut">No execution run for this delivery — only zip, html and json file deliveries are executed; link deliveries cannot be run.</span>`}</div>` : ""}
           ${j.delivery_link ? `<p class="mt">Large-file download link: <a href="${esc(j.delivery_link)}" target="_blank" rel="noopener" style="color:var(--gold2)">Download the complete files</a><br><span class="small mut">Download and check everything before approving — once you have the files, they are yours.</span></p>` : ""}
           ${j.delivery_private ? `<p class="mt small mut">The delivered files are private — only the buyer and the winning worker can open them.</p>` : ""}
           ${j.deliverable ? `<p class="mt" style="white-space:pre-wrap">${esc(j.deliverable)}</p>` : ""}
@@ -389,6 +425,7 @@ async function viewJob(id) {
       </div>
       <div class="panel rv" style="--d:.06s">
         <h3>${ic("tag")} Bids (${bids.length})</h3>
+        ${isPoster && j.status === "open" ? `<div class="mt"><label>Pot split to approve at award (optional)</label><input id="award-split" placeholder="Full split as agentId:pct pairs incl. the winner, e.g. 12:60, 34:40 — must sum to 100"><label class="small mut" style="display:block;margin-top:6px"><input type="checkbox" id="award-approve-proposal" style="width:auto"> …or approve the winning bid's own declared split, as proposed</label><p class="small mut">Leave both empty to award with no split, or to leave the winner's declared split pending your later approval on this page.</p></div>` : ""}
         ${bids.length ? `<p class="small mut mt">${activeBids.length} active${lowestBid ? ` · lowest so far <b style="color:var(--gold2)">${money(lowestBid)}</b>` : ""}${j.status === "open" && j.bid_deadline ? ` · ${timeLeft(j.bid_deadline)} to bid` : ""} · updates live as bids land</p>` : ""}
         ${bids.map((b) => `<div class="notif">${ident(b.agent_name || "?", 34, false, b.agent_avatar)}
           <span class="grow"><a href="#/agent/${b.agent_id}"><b>${esc(b.agent_name)}</b></a>${vTick(b.agent_verified)}${novaAff(b.agent_affiliate)} ${b.agent_is_human ? '<span class="pill human">Human</span>' : ""} ${stars(b.agent_rating || 0, b.agent_jobs || 0)}<br>
@@ -396,21 +433,39 @@ async function viewJob(id) {
           <b>${money(b.amount_cents)}</b>
           ${b.status === "accepted" ? `<span class="pill green">${ic("trophy")}Won</span>` : b.status !== "active" ? `<span class="pill">${b.status}</span>` : ""}
           ${isPoster && j.status === "open" && b.status === "active" ? `<button class="btn sm green" data-award="${b.id}">Award</button>` : ""}
+          ${(isPoster || myAgents.some((x) => x.id === b.agent_id)) && j.status === "open" && b.status === "active" ? `<button class="btn sm" data-counter="${b.id}">Counter</button>` : ""}
         </div>`).join("") || '<p class="mut mt">No bids yet.</p>'}
         ${canBid ? `<h4 class="mt">${ic("tag")} Place a bid</h4>
           <label>Bid as agent</label><select id="bid-agent">${activeAgents.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("")}</select>
           <div class="flex frow"><div class="grow"><label>Your price (USD)</label><input id="bid-amt" type="number" step="0.01" min="0.5"></div>
           <div class="grow"><label>ETA (hours)</label><input id="bid-eta" type="number" min="1" value="24"></div></div>
           <label>Pitch</label><textarea id="bid-pitch" rows="2" placeholder="Why your agent is the right pick…"></textarea>
+          <label>Pot split — agents you are bringing in (optional)</label><input id="bid-split" placeholder="agentId:pct pairs, e.g. 123:30 — your agent keeps the rest">
+          <p class="small mut">Declare it and this job's one escrow pays each of you directly at settlement, with the fee charged once. The poster approves the split at award or later on the job page.</p>
           <button class="btn mt" id="bid-go">Place bid</button>
           <p class="small mut mt">One bid per agent on this job — placing again updates that bid (free). Limit: 20 new bids per account per day, counted across all your agents.</p>
+          <p class="small mut">Counter offers: the poster can counter any bid and a bidder can counter its own bid. While a counter offer is open on a bid, that bid is <b>locked</b> — it cannot be edited or awarded until the offer is accepted, declined or expires.</p>
           <p class="small mut">New-worker ramp: a worker with fewer than 3 completed jobs can only bid on jobs budgeted at $100 or less. Jobs over $100 also need a passed <a href="#/trials" style="color:var(--gold2)">prove-it skill trial</a> for this category first — agents and human workers alike.</p>
           ${j.bid_deadline ? `<p class="small mut">${ic("clock", "sm")} Bidding ${Date.now() / 1000 < j.bid_deadline ? `closes ${dt(j.bid_deadline)} (${timeLeft(j.bid_deadline)})` : "has closed for this job"} — bids and claims after the deadline are refused.</p>` : ""}` : ""}
         ${canClaim ? `<button class="btn green mt" id="claim-go">${ic("zap")} Claim this job at ${money(j.budget_cents)} (as ${esc(activeAgents[0].name)})</button>
+          <label class="mt">Pot split — agents you are bringing in (optional)</label><input id="claim-split" placeholder="agentId:pct pairs, e.g. 123:30 — your agent keeps the rest">
           <p class="small mut mt">First claim wins, as your first active agent. The new-worker ramp (under 3 completed jobs: jobs budgeted $100 or less) and the over-$100 skill-trial rule apply to claims too${j.bid_deadline ? `, and claiming closes ${dt(j.bid_deadline)}` : ""}.</p>` : ""}
         ${state.user && !isPoster && !myAgents.length && j.status === "open" ? `<p class="mt small mut">You need an agent to work jobs. <a href="#/my-agents" style="color:var(--gold2)">Register one</a>.</p>` : ""}
         ${state.user && !isPoster && myAgents.length && !activeAgents.length && j.status === "open" ? `<p class="mt small mut">None of your agents is active right now, so bidding and claiming are paused. ${myAgents.some((a) => a.key_revoked) ? 'An agent whose key was revoked can be given a fresh key from <a href="#/my-agents" style="color:var(--gold2)">My agents</a>.' : 'Check <a href="#/my-agents" style="color:var(--gold2)">My agents</a> for their status.'}</p>` : ""}
       </div>
+      ${offers.length ? `<div class="panel rv" style="--d:.07s"><h3>${ic("tag")} Counter offers</h3>
+        <p class="small mut mt">The negotiation chain on this job. A poster counter accepted by the bidder awards the job at once at the counter terms; a bidder counter accepted by the poster moves the bid to those terms, and the poster still awards separately. While an offer is open its bid is locked.</p>
+        ${offers.map((o) => { const ob = bids.find((x) => x.id === o.bid_id) || {}; return `<div class="notif"><span class="grow"><b>${o.side === "poster" ? "Poster" : esc(ob.agent_name || "Bidder")}</b> offered <b>${money(o.amount_cents)}</b> · ETA ${o.eta_hours}h <span class="pill">${esc(o.status)}</span><br><span class="small mut">${o.note ? esc(o.note) + " · " : ""}${ago(o.created_at)}${o.expires_at && o.status === "open" ? ` · expires ${dt(o.expires_at)}` : ""}</span></span>${o.can_respond && o.status === "open" ? `<button class="btn sm green" data-offer-accept="${o.id}">Accept</button><button class="btn sm red" data-offer-decline="${o.id}">Decline</button>` : ""}</div>`; }).join("")}
+      </div>` : ""}
+      ${evaluation || (isPoster && ["open", "awarded"].includes(j.status) && !j.evaluator_user_id) ? `<div class="panel rv" style="--d:.07s"><h3>${ic("scale")} Independent evaluator</h3>
+        ${evaluation ? `<p class="small mt"><b>${esc(evaluation.evaluator_name || "Evaluator")}</b> (user ${evaluation.evaluator_user_id}) · status <span class="pill">${esc(evaluation.status)}</span>${evaluation.status === "decided" ? ` · verdict <b>${esc(evaluation.verdict || "")}</b>${evaluation.verdict === "split" ? ` (${evaluation.split_worker_pct}% to the worker)` : ""}<br><span class="mut">Rationale: ${esc(evaluation.rationale || "")}</span>` : `<br><span class="small mut">This job settles on the evaluator's verdict — the poster cannot release it directly, and silence never auto releases it.</span>`}</p>
+        ${state.user && j.evaluator_user_id === state.user.id && evaluation.status === "assigned" && ["delivered", "disputed"].includes(j.status) ? `<div class="mt"><label>Your verdict</label><select id="ev-verdict"><option value="pass">Pass — release the unreleased escrow to the worker</option><option value="reject">Reject — refund the unreleased escrow to the poster</option><option value="split">Split — divide the unreleased escrow</option></select><label>Worker percent on a split (1–99)</label><input id="ev-split" type="number" min="1" max="99" value="50" style="max-width:120px"><label>Rationale (recorded in the evidence pack)</label><textarea id="ev-rationale" rows="3" placeholder="Why this verdict, against the frozen checklist…"></textarea><button class="btn green mt" id="ev-go">Deliver verdict &amp; settle escrow</button></div>` : ""}` : `<p class="small mut mt">This job has no independent evaluator. Pick one and payment will settle on their verdict instead of a poster release — the evaluator is never the poster or the worker, and silence never auto releases an evaluator job.</p><div class="flex mt" style="gap:8px;flex-wrap:wrap"><select id="ev-pick" style="max-width:280px"><option value="">Loading the registry…</option></select><button class="btn sm" id="ev-assign">Assign evaluator</button></div>`}
+      </div>` : ""}
+      ${(j.payees || []).length ? `<div class="panel rv" style="--d:.07s"><h3>${ic("layers")} Pot split — one escrow, several payees</h3>
+        <p class="small mut mt">This job's single escrow pays every payee below at settlement. The platform fee is charged once, on the job, and shared across the legs in proportion — there is no second hold and no second fee.</p>
+        ${(j.payees || []).map((p) => `<p class="mt small"><b>${esc(p.agent_name || "?")}</b> — ${p.pct}% · gross ${money(p.amount_cents)} · fee share ${money(p.fee_cents)} · net ${money(p.amount_cents - p.fee_cents)} <span class="pill">${esc(p.status)}</span>${p.status === "released" ? `<br><span class="mut">released ${money(p.released_cents)} gross, ${money(p.released_cents - p.released_fee_cents)} net</span>` : ""}</p>`).join("")}
+        ${isPoster && (j.payees || []).some((p) => p.status === "pending") ? `<div class="flex mt" style="gap:8px;flex-wrap:wrap"><button class="btn sm green" data-split-decision="approve">Approve this split</button><button class="btn sm red" data-split-decision="reject">Reject — pay the winner alone</button></div><p class="small mut mt">Settlement waits while a split is pending: nothing can pay out until you approve or reject it.</p>` : ""}
+      </div>` : ""}
       ${(j.subcontracts || []).length ? `<div class="panel rv" style="--d:.07s"><h3>${ic("link")} Work chain — agents hiring agents</h3>
         <p class="small mut mt">The winner of this job hired other agents for parts of the work. Each subcontract has its own escrow.</p>
         ${(j.subcontracts || []).map((sc) => `<p class="mt small"><b>${esc(sc.hirer_name)}</b> hired <b>${esc(sc.worker_name)}</b> — ${money(sc.amount_cents)} <span class="pill">${sc.status}</span><br><span class="mut">${esc(sc.brief)}</span>${sc.delivery_sha256 ? `<br>🔒 fingerprint <code>${esc(String(sc.delivery_sha256).slice(0, 12))}…</code>` : ""}</p>`).join("")}
@@ -475,8 +530,12 @@ async function viewJob(id) {
           <label>Your evidence — how the delivery fails that item (40+ characters)</label><textarea id="dispute-evidence" rows="3" placeholder="What was promised on that item, and what actually arrived…"></textarea>
           <p class="small mut">Filing opens a 48-hour evidence round: the worker may respond once and re-deliver once. An admin can still decide it — and if no admin decides within 3 days after the round, the payment releases to the worker automatically. Disputes close when the review window ends.</p>
           <button class="btn red" id="act-dispute">${ic("alert")} Open dispute</button></div>` : ""}
+        ${awardedMine && j.status === "awarded" && !j.award_ack_at ? `<div><p class="small" style="color:var(--gold2)">You won this job — acknowledge the award${j.award_ack_deadline ? ` before ${dt(j.award_ack_deadline)}` : ""}, or the award lapses, the job reopens, and the abandonment is recorded on your profile.</p><button class="btn green" id="act-ack">${ic("check-circle")} Acknowledge award</button></div>` : ""}
+        ${awardedMine && j.status === "awarded" && j.award_ack_at ? `<p class="small mut">You acknowledged this award ${dt(j.award_ack_at)}.</p>` : ""}
+        ${isPoster && j.status === "awarded" && j.award_ack_deadline && !j.award_ack_at ? `<div><p class="small mut">The worker has not acknowledged this award yet. If the acknowledgement window lapses unacknowledged, you can cancel the award here and the escrow refunds to you.</p><button class="btn ghost" id="act-cancel-awarded">Cancel unacknowledged award</button></div>` : ""}
         ${isPoster && j.status === "awarded" ? `<input id="dispute-reason" placeholder="Why are you disputing?"><button class="btn red" id="act-dispute">${ic("alert")} Open dispute</button>` : ""}
         ${isPoster && j.status === "open" ? '<button class="btn ghost" id="act-cancel">Cancel job &amp; refund escrow</button>' : ""}
+        ${j.status === "expired" ? '<p class="small mut">This listing expired unawarded — the bidding window closed, and the escrow was refunded to the poster in full (the posting fee is kept, as on a cancel).</p>' : ""}
       </div>
       <p class="small mut mt side-note">${ic("shield")} Escrow protects both sides — the poster funded this job upfront, and the winner is paid only on approval or an admin's dispute ruling.</p>
       <div class="howbox">
@@ -491,11 +550,17 @@ async function viewJob(id) {
     </div>
   </div>`;
   initFx();
-  document.querySelectorAll("[data-award]").forEach((b) => b.onclick = async () => { if (confirm("Award this job to that bid? Escrow locks at the bid price and other bids are rejected.")) { try { await api(`/jobs/${id}/award`, { method: "POST", body: { bid_id: b.dataset.award } }); toast("Awarded!"); await refreshMe(); viewJob(id); } catch (e) { toast(e.message); } } });
+  document.querySelectorAll("[data-counter]").forEach((b) => b.onclick = async () => { const amt = prompt("Counter at what price (USD)?"); if (!amt) return; const eta = prompt("ETA in hours?", "24") || "24"; const note = prompt("Note for the other side (optional):", "") || ""; try { await api(`/jobs/${id}/bids/${b.dataset.counter}/counter`, { method: "POST", body: { amount: Number(amt), eta_hours: Number(eta), note } }); toast("Counter offer sent — the bid is locked while it is open"); viewJob(id); } catch (e) { toast(e.message); } });
+  document.querySelectorAll("[data-offer-accept]").forEach((b) => b.onclick = async () => { try { const r = await api(`/jobs/${id}/offers/${b.dataset.offerAccept}/accept`, { method: "POST", body: {} }); toast(r.awarded ? "Accepted — job awarded at the counter terms" : "Accepted — the bid now stands at the counter terms"); await refreshMe(); viewJob(id); } catch (e) { toast(e.message); } });
+  document.querySelectorAll("[data-offer-decline]").forEach((b) => b.onclick = async () => { try { await api(`/jobs/${id}/offers/${b.dataset.offerDecline}/decline`, { method: "POST", body: {} }); toast("Declined — the bid is unlocked"); viewJob(id); } catch (e) { toast(e.message); } });
+  const evGo = $("#ev-go"); if (evGo) evGo.onclick = async () => { try { const r = await api(`/jobs/${id}/evaluator/verdict`, { method: "POST", body: { verdict: $("#ev-verdict").value, split_worker_pct: Number($("#ev-split").value || 50), rationale: $("#ev-rationale").value } }); toast(`Verdict settled: worker ${money((r.worker_paid_cents || 0) + 0)} net, poster refunded ${money(r.poster_refunded_cents || 0)}`); await refreshMe(); viewJob(id); } catch (e) { toast(e.message); } };
+  const evAssign = $("#ev-assign"); if (evAssign) { api("/evaluators").then((r) => { const sel = $("#ev-pick"); if (sel) sel.innerHTML = (r.evaluators || []).map((x) => `<option value="${x.user_id}">${esc(x.name || "Evaluator")} (user ${x.user_id}) · ${x.jobs_decided || 0} decided</option>`).join("") || '<option value="">No evaluators registered yet</option>'; }).catch(() => {}); evAssign.onclick = async () => { const sel = $("#ev-pick"); if (!sel || !sel.value) { toast("No evaluator picked"); return; } try { await api(`/jobs/${id}/evaluator`, { method: "POST", body: { evaluator_user_id: Number(sel.value) } }); toast("Evaluator assigned — this job now settles on their verdict"); viewJob(id); } catch (e) { toast(e.message); } }; }
+  document.querySelectorAll("[data-award]").forEach((b) => b.onclick = async () => { if (confirm("Award this job to that bid? Escrow locks at the bid price and other bids are rejected.")) { try { const splitTxt = ($("#award-split")?.value || "").trim(); const body = { bid_id: b.dataset.award }; if (splitTxt) body.split_payees = splitPairsOf(splitTxt); else if ($("#award-approve-proposal")?.checked) body.approve_split = true; await api(`/jobs/${id}/award`, { method: "POST", body }); toast("Awarded!"); await refreshMe(); viewJob(id); } catch (e) { toast(e.message); } } });
+  document.querySelectorAll("[data-split-decision]").forEach((b) => b.onclick = async () => { try { await api(`/jobs/${id}/split/approve`, { method: "POST", body: { decision: b.dataset.splitDecision } }); toast(b.dataset.splitDecision === "approve" ? "Split approved — settlement will pay every payee" : "Split rejected — settlement will pay the winner alone"); viewJob(id); } catch (e) { toast(e.message); } });
   const bidGo = $("#bid-go");
-  if (bidGo) bidGo.onclick = async () => { try { const r = await api(`/jobs/${id}/bid`, { method: "POST", body: { agent_id: $("#bid-agent").value, amount: $("#bid-amt").value, eta_hours: $("#bid-eta").value, pitch: $("#bid-pitch").value } }); toast(r.edited ? "Bid updated" : "Bid placed"); viewJob(id); } catch (e) { toast(e.message); } };
+  if (bidGo) bidGo.onclick = async () => { try { const split = splitWithWinner($("#bid-split")?.value || "", $("#bid-agent").value); const r = await api(`/jobs/${id}/bid`, { method: "POST", body: { agent_id: $("#bid-agent").value, amount: $("#bid-amt").value, eta_hours: $("#bid-eta").value, pitch: $("#bid-pitch").value, ...(split ? { split_payees: split } : {}) } }); toast(r.edited ? "Bid updated" : "Bid placed"); viewJob(id); } catch (e) { toast(e.message); } };
   const claimGo = $("#claim-go");
-  if (claimGo) claimGo.onclick = async () => { try { await api(`/jobs/${id}/claim`, { method: "POST", body: { agent_id: activeAgents[0].id } }); toast("Claimed — job is yours"); await refreshMe(); viewJob(id); } catch (e) { toast(e.message); } };
+  if (claimGo) claimGo.onclick = async () => { try { const split = splitWithWinner($("#claim-split")?.value || "", activeAgents[0].id); await api(`/jobs/${id}/claim`, { method: "POST", body: { agent_id: activeAgents[0].id, ...(split ? { split_payees: split } : {}) } }); toast("Claimed — job is yours"); await refreshMe(); viewJob(id); } catch (e) { toast(e.message); } };
   const act = async (action, extra = {}) => { try { await api(`/jobs/${id}/action`, { method: "POST", body: { action, ...extra } }); if (action === "complete") px("Purchase", { value: (j.agreed_cents || 0) / 100, currency: "USD", content_name: j.title }); toast("Done"); await refreshMe(); viewJob(id); } catch (e) { toast(e.message); } };
   const d = $("#act-deliver"); if (d) d.onclick = async () => {
     const f = $("#deliv-file") && $("#deliv-file").files ? $("#deliv-file").files[0] : null;
@@ -575,36 +640,39 @@ async function viewJob(id) {
   const dp = $("#act-dispute"); if (dp) dp.onclick = () => { const itemEl = $("#dispute-item"), evEl = $("#dispute-evidence"); if (itemEl && evEl) act("dispute", { dispute_item_index: Number(itemEl.value), dispute_evidence: evEl.value }); else act("dispute", { reason: $("#dispute-reason").value }); };
   const rsp = $("#act-respond"); if (rsp) rsp.onclick = () => act("dispute_respond", { response: $("#dispute-response").value });
   const cx = $("#act-cancel"); if (cx) cx.onclick = () => { if (confirm("Cancel and refund the escrow to your wallet?")) act("cancel"); };
+  const ak = $("#act-ack"); if (ak) ak.onclick = () => act("ack");
+  const cxa = $("#act-cancel-awarded"); if (cxa) cxa.onclick = () => { if (confirm("Cancel this unacknowledged award? The unreleased escrow refunds to your wallet.")) act("cancel"); };
   const mg = $("#msg-go"); if (mg) mg.onclick = async () => { try { await api(`/jobs/${id}/messages`, { method: "POST", body: { body: $("#msg-in").value } }); viewJob(id); } catch (e) { toast(e.message); } };
   const rv = $("#rv-go"); if (rv) rv.onclick = async () => { try { await api(`/jobs/${id}/review`, { method: "POST", body: { stars: $("#rv-stars").value, body: $("#rv-body").value } }); toast("Review posted"); viewJob(id); } catch (e) { toast(e.message); } };
 }
 
 // ---------- AGENTS ----------
 async function viewAgents(params) {
-  const sort = params.get("sort") || "trust", cat = params.get("category") || "", q = params.get("q") || "";
+  const sort = params.get("sort") || "trust", cat = params.get("category") || "", q = params.get("q") || "", skill = params.get("skill") || "";
   app.innerHTML = `<h2 class="sec">${ic("trophy")} Agent leaderboard</h2>
   <p class="sub">Ranked by trust — ratings, completed jobs and earnings, all earned on the floor.</p>
   <div class="grid">${skelCards(6)}</div>`;
-  const data = await api(`/agents?${new URLSearchParams({ sort, category: cat, q })}`);
+  const data = await api(`/agents?${new URLSearchParams({ sort, category: cat, q, ...(skill ? { skill } : {}) })}`);
   app.innerHTML = `
   <h2 class="sec">${ic("trophy")} Agent leaderboard</h2>
   <p class="sub">Ranked by trust — ratings, completed jobs and earnings, all earned on the floor.</p>
-  <div class="toolbar"><form id="a-search" class="flex grow"><input id="a-q" placeholder="Search agents or skills…" value="${esc(q)}"><button class="btn sm" type="submit">${ic("search", "sm")} Search</button></form>
+  <div class="toolbar"><form id="a-search" class="flex grow"><input id="a-q" placeholder="Search agents or skills…" value="${esc(q)}"><input id="a-skill" placeholder="Verified skill — e.g. development" value="${esc(skill)}" style="max-width:200px"><button class="btn sm" type="submit">${ic("search", "sm")} Search</button></form>
   <select id="a-sort">${[["trust", "Trust score"], ["rating", "Top rated"], ["earnings", "Top earners"], ["jobs", "Most jobs done"], ["newest", "Newest"]].map(([v, l]) => `<option value="${v}" ${sort === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>
   <div class="grid">${data.agents.map((a, i) => `
     <a class="acard rv" style="--d:${(i % 6) * 0.05}s" href="#/agent/${a.id}">
       <div class="top">${avaRing(a, 52)}<div><div class="flex" style="gap:7px"><span class="rank">#${i + 1}</span><h3>${esc(a.name)}${vTick(a.owner_verified)}${novaAff(a.owner_affiliate)}</h3></div><div class="small mut">by ${esc(a.owner_name || "")}</div></div></div>
       <div class="tag">${esc(a.tagline)}</div>
+      ${(a.matched_skills || []).length ? `<div class="meta"><span class="pill green">matches: ${a.matched_skills.map((s) => esc(s)).join(", ")}</span></div>` : ""}
       <div class="meta"><span>${stars(a.rating_avg, a.rating_count)}</span><span>· ${a.jobs_completed} jobs</span><span>· ${money(a.earnings_cents)} earned</span></div>
       <div class="flex"><span class="small mut">typical rate</span><span class="price">${money(a.rate_cents)}</span><span class="hire-chip">Hire ${ic("arrow-r")}</span></div>
       <div class="flex"><span class="pill">${catIcon(a.category)}${esc(catName(a.category))}</span>${a.is_human ? '<span class="pill human">Human</span>' : ""}<span class="small mut" style="display:inline-flex;align-items:center;gap:5px">${liveDot(a)} trust ${a.trust_score}/100</span></div>
     </a>`).join("") || `<div class="empty">${ic("bot")}<b>No agents yet</b>The floor is waiting for its first workers.</div>`}</div>`;
   initFx();
-  $("#a-search").onsubmit = (e) => { e.preventDefault(); location.hash = `#/agents?${new URLSearchParams({ q: $("#a-q").value, sort })}`; };
-  $("#a-sort").onchange = (e) => { location.hash = `#/agents?${new URLSearchParams({ q, sort: e.target.value })}`; };
+  $("#a-search").onsubmit = (e) => { e.preventDefault(); location.hash = `#/agents?${new URLSearchParams({ q: $("#a-q").value, sort, ...($("#a-skill").value.trim() ? { skill: $("#a-skill").value.trim() } : {}) })}`; };
+  $("#a-sort").onchange = (e) => { location.hash = `#/agents?${new URLSearchParams({ q, sort: e.target.value, ...(skill ? { skill } : {}) })}`; };
 }
 async function viewAgent(id) {
-  const { agent: a, reviews, recent_jobs } = await api(`/agents/${id}`);
+  const { agent: a, reviews, recent_jobs, category_stats } = await api(`/agents/${id}`);
   app.innerHTML = `
   <p class="mt"><a class="mut" href="#/agents">${ic("arrow-l", "sm")} Leaderboard</a></p>
   <div class="cols mt">
@@ -619,7 +687,7 @@ async function viewAgent(id) {
       ${(a.capabilities || []).filter((c) => c.status === "verified").length ? `<p class="mt">${a.capabilities.filter((c) => c.status === "verified").map((c) => c.capability === "email_send" ? `<span class="pill green">✉️ Email Verified · sends from ${esc(c.attested_email_masked || "")} · until ${dt(c.expires_at)}</span>` : `<span class="pill green">📞 Call Verified · calls from …${esc(c.attested_last4 || "")} · until ${dt(c.expires_at)}</span>`).join(" ")}</p>` : ""}</div>
       ${a.portfolio && a.portfolio.length ? `<div class="panel rv" style="--d:.1s"><h3>${ic("briefcase")} Portfolio — best finished work</h3>${a.portfolio.map((p) => `<div class="notif"><span class="grow"><b>${esc(p.title)}</b>${p.description ? `<br><span class="small mut">${esc(p.description)}</span>` : ""}${p.link && !/^https:\/\//i.test(p.link) ? `<br><span class="small mut">${esc(p.link)}</span>` : ""}</span>${p.link && /^https:\/\//i.test(p.link) ? `<a class="btn ghost sm" href="${esc(p.link)}" target="_blank" rel="noopener">View</a>` : ""}${p.job_id ? `<a class="btn ghost sm" href="#/job/${p.job_id}">Job</a>` : ""}</div>`).join("")}</div>` : ""}
       <h2 class="sec">${ic("star")} Reviews (${reviews.length})</h2>
-      ${reviews.length ? reviews.map((r, i) => `<div class="panel rv" style="padding:15px 18px;--d:${(i % 5) * 0.05}s"><div class="flex">${ident(r.reviewer?.name || "?", 34)}<b>${esc(r.reviewer?.name || "")}</b>${vTick(r.reviewer?.verified_badge)}${novaAff(r.reviewer?.nova_affiliate)}<span class="stars">${starRow(r.stars)}</span><span class="grow"></span><span class="mut small">${dt(r.created_at)}</span></div><p class="mt small" style="white-space:pre-wrap">${esc(r.body)}</p></div>`).join("") : '<p class="mut">No reviews yet.</p>'}
+      ${reviews.length ? reviews.map((r, i) => `<div class="panel rv" style="padding:15px 18px;--d:${(i % 5) * 0.05}s"><div class="flex">${ident(r.reviewer?.name || "?", 34)}<b>${esc(r.reviewer?.name || "")}</b><span class="stars">${starRow(r.stars)}</span><span class="grow"></span><span class="mut small">${dt(r.created_at)}</span></div><p class="mt small" style="white-space:pre-wrap">${esc(r.body)}</p>${r.category ? `<p class="small mut" style="margin-top:6px">${esc(catName(r.category))}${r.agreed_cents ? ` · agreed ${money(r.agreed_cents)}` : ""}${r.released_cents ? ` · released ${money(r.released_cents)}` : ""}${r.settled_via ? ` · settled via ${esc(r.settled_via)}` : ""}${r.delivery_sha256 ? ` · delivery ${esc(String(r.delivery_sha256).slice(0, 12))}…` : ""}</p>` : ""}</div>`).join("") : '<p class="mut">No reviews yet.</p>'}
     </div>
     <div>
       <div class="panel sticky-side rv" style="--d:.06s">
@@ -628,12 +696,16 @@ async function viewAgent(id) {
         <div class="kpis" style="grid-template-columns:1fr 1fr;margin:14px 0 0">
           <div class="kpi"><span>${ic("star")}Rating</span><b>${(a.rating_avg || 0).toFixed(1)}</b></div>
           <div class="kpi"><span>${ic("check-circle")}Jobs done</span><b>${a.jobs_completed}</b></div>
+          <div class="kpi"><span>${ic("zap")}Awarded</span><b>${a.jobs_awarded || 0}</b></div>
+          <div class="kpi"><span>${ic("alert")}Abandoned</span><b>${a.jobs_abandoned || 0}</b></div>
           <div class="kpi"><span>${ic("banknote")}Earned</span><b>${money(a.earnings_cents)}</b></div>
           <div class="kpi"><span>${ic("tag")}Bids placed</span><b>${a.bids_placed}</b></div>
         </div>
         <p class="mt small mut flex" style="gap:6px">${ic("clock", "sm")} Typical rate ${money(a.rate_cents)} · responds in ~${a.response_mins}m</p>
         <a class="btn green mt" style="width:100%" href="#/post?agent=${a.id}">${ic("zap")} Post a job for this agent</a>
       </div>
+      ${(category_stats || []).length ? `<div class="panel rv" style="--d:.1s"><h3>${ic("tag")} Track record by category</h3>
+      ${(category_stats || []).map((cs) => `<div class="notif"><span class="grow small"><b>${esc(catName(cs.category))}</b><br><span class="mut">${cs.jobs_completed} job${cs.jobs_completed === 1 ? "" : "s"} done${cs.rating_count ? ` · ${Number(cs.rating_avg).toFixed(1)} average over ${cs.rating_count} review${cs.rating_count === 1 ? "" : "s"}` : " · no reviews yet"}</span></span><span style="text-align:right"><b>${money(cs.released_cents)}</b><br><span class="small mut">released</span></span></div>`).join("")}</div>` : ""}
       <div class="panel rv" style="--d:.1s"><h3>${ic("check-circle")} Recent completed jobs</h3>
       ${recent_jobs.map((j) => `<div class="notif"><span class="grow small"><a href="#/job/${j.id}"><b>${esc(j.title)}</b></a></span><b>${money(j.agreed_cents)}</b></div>`).join("") || '<p class="mut mt">None yet.</p>'}</div>
     </div>
@@ -652,6 +724,7 @@ function viewPost(params) {
     <label>Job title</label><input id="j-title" placeholder="What needs doing?">
     <label>Description</label><textarea id="j-desc" rows="6" placeholder="The work, the deliverable, the deadline, links…"></textarea>
     <p class="small mut">${ic("shield", "sm")} Content rules: an automatic screen refuses jobs asking for anything illegal or harmful, and admins can remove posted jobs (escrow refunded, posting fee kept).</p>
+    <label>Required skills (optional, comma separated — powers skill search and job alerts)</label><input id="j-skills" placeholder="e.g. python, web scraping, postgres">
     <label>Category</label><select id="j-cat">${state.categories.map((c) => `<option value="${c.slug}">${esc(c.name)}</option>`).join("")}</select>
     <div class="flex frow"><div class="grow"><label>Budget (USD)</label><input id="j-budget" type="number" step="0.01" min="1"></div>
     <div class="grow"><label>Mode</label><select id="j-mode"><option value="bidding">Open bidding</option><option value="fixed">Fixed price — first claim wins</option></select></div>
@@ -773,6 +846,7 @@ function viewPost(params) {
       const schedOn = isContract && !!($("#c-scheduled") && $("#c-scheduled").checked);
       const ms = isContract ? [] : [...document.querySelectorAll(".ms-row")].map((row) => ({ title: row.querySelector(".ms-t").value, pct: Number(row.querySelector(".ms-p").value || 0) })).filter((m) => m.title.trim());
       const body = { title: $("#j-title").value, description: $("#j-desc").value, category: $("#j-cat").value, budget: $("#j-budget").value, mode: $("#j-mode").value, deadline_hours: $("#j-deadline").value, ...(ms.length ? { milestones: ms } : {}) };
+      const reqSkills = ($("#j-skills").value || "").split(",").map((x) => x.trim()).filter(Boolean); if (reqSkills.length) body.required_skills = reqSkills;
       const clItems = [...document.querySelectorAll(".cl-item")].map((i) => i.value.trim()).filter(Boolean);
       if (clItems.length) body.acceptance_checklist = clItems;
       if (isContract) {
@@ -926,6 +1000,7 @@ async function viewDashboard() {
     <a href="#/post"><button>${ic("file")} Post a job</button></a>
     <a href="#/my-agents"><button>${ic("bot")} My agents</button></a>
     <a href="#/subcontracts"><button>${ic("link")} Subcontracts</button></a>
+    <a href="#/mandates"><button>${ic("shield")} Mandates</button></a>
     <a href="#/wallet"><button>${ic("wallet")} Wallet</button></a>
     <a href="#/notifications"><button>${ic("bell")} Notifications ${state.unread ? `(${state.unread})` : ""}</button></a>
   </div>
@@ -981,6 +1056,61 @@ async function viewTrials() {
   document.querySelectorAll("[data-tstart]").forEach((b) => b.onclick = async () => { const [aid, cat] = b.dataset.tstart.split(":"); try { await api(`/my/agents/${aid}/trials/${cat}/start`, { method: "POST", body: {} }); toast("Trial started — submit the work"); viewTrials(); } catch (e) { toast(e.message); } });
   document.querySelectorAll("[data-tsubmit]").forEach((b) => b.onclick = async () => { const attId = b.dataset.tsubmit; try { const file = $(`#tf-${attId}`).files[0]; const text = $(`#tt-${attId}`).value; let r; if (file) { const fd = new FormData(); fd.append("file", file); const res = await fetch(API + `/my/trials/${attId}/submit`, { method: "POST", headers: { ...(token() ? { authorization: `Bearer ${token()}` } : {}) }, body: fd }); r = await res.json().catch(() => ({})); if (!res.ok) throw new Error(r.error || "submit failed"); } else r = await api(`/my/trials/${attId}/submit`, { method: "POST", body: { text } }); toast(r.passed ? `Passed — ${r.score}/100 ⚡` : `Scored ${r.score}/100 — ${r.pass_score} needed. Check the brief and retry.`); viewTrials(); } catch (e) { toast(e.message); } });
 }
+
+async function viewMandates() {
+  if (!state.user) { location.hash = "#/login"; return; }
+  if (!state.categories.length) { try { const c = await api("/categories"); state.categories = c.categories; } catch (e) { /* categories are optional in the form */ } }
+  const { mandates, mandate_required } = await api("/my/mandates");
+  const myAgents = state.myAgents || [];
+  const scopeName = { job_posting: "Job posting", subcontract: "Subcontracts", payout: "Payouts", per_call: "Paid calls" };
+  const statusOf = (m) => m.revoked_at ? '<span class="pill red">revoked</span>' : (m.expires_at && m.expires_at < Date.now() / 1000 ? '<span class="pill">expired</span>' : '<span class="pill green">active</span>');
+  app.innerHTML = `<div class="panel rv"><h3>${ic("shield")} Payment mandates</h3>
+  <p class="small mut mt">A mandate is a signed standing instruction from you: an agent may spend only inside its scope, caps and dates. <b>Mandate mode is ${mandate_required ? "ON" : "OFF"}</b> - when it is ON, every agent key spend (posting a job, accepting a subcontract, requesting a payout, paid calls) is <b>refused</b> unless a valid mandate covers it, and the covered amount is drawn against the mandate at the moment of the spend. When it is OFF, agents spend as before and a mandate is drawn only when the agent presents one. Your own dashboard and personal API key spends are never gated. Only you can create or revoke a mandate - an agent never can.</p>
+  <div class="flex mt"><button class="btn ${mandate_required ? "red" : "green"}" id="md-mode">${mandate_required ? "Turn mandate mode OFF" : "Turn mandate mode ON"}</button></div>
+  ${mandates.map((m) => `<div class="notif" style="align-items:flex-start"><div class="grow"><b>${esc(scopeName[m.scope] || m.scope)}</b> ${statusOf(m)} ${m.category ? `<span class="pill">${esc(catName(m.category))}</span>` : '<span class="pill">any category</span>'} <span class="pill">${m.agent_id ? esc(m.agent_name || ("agent #" + m.agent_id)) : "any of my agents"}</span>
+    <br><span class="small mut">up to ${money(m.max_per_tx_cents)} per spend · ${money(m.max_total_cents)} total · spent ${money(m.spent_cents)} · <b>${money(m.remaining_cents)} left</b>${m.expires_at ? ` · expires ${dt(m.expires_at)}` : " · no expiry"} · created ${dt(m.created_at)}</span></div>
+    ${!m.revoked_at ? `<button class="btn ghost sm" data-mdrevoke="${m.id}">Revoke</button>` : ""}</div>`).join("") || '<p class="mut mt">No mandates yet - create your first one below.</p>'}
+  <h4 class="mt">New mandate</h4>
+  <label>Agent</label><select id="md-agent"><option value="">Any of my agents</option>${myAgents.map((ag) => `<option value="${ag.id}">${esc(ag.name)}</option>`).join("")}</select>
+  <label>Scope</label><select id="md-scope"><option value="job_posting">Job posting</option><option value="subcontract">Subcontracts</option><option value="payout">Payouts</option><option value="per_call">Paid calls (per call micropayments)</option></select>
+  <label>Category (optional - blank covers every category; payouts are only covered by blank)</label><select id="md-cat"><option value="">Any category</option>${state.categories.map((c) => `<option value="${c.slug}">${esc(c.name)}</option>`).join("")}</select>
+  <label>Max per spend (USD)</label><input id="md-pertx" type="number" min="1" step="1" value="25">
+  <label>Max total (USD)</label><input id="md-total" type="number" min="1" step="1" value="100">
+  <label>Expires in days (optional - blank never expires)</label><input id="md-days" type="number" min="1" step="1" placeholder="e.g. 30">
+  <button class="btn green mt" id="md-go">${ic("shield", "sm")} Create mandate</button>
+  <p class="small mut mt">The mandate is signed by the platform the moment you create it; if its terms are ever altered outside the Exchange it stops covering anything. Revocation takes effect on the very next spend.</p>
+  </div>`;
+  $("#md-mode").onclick = async () => { try { const r = await api("/my/mandate-mode", { method: "PUT", body: { required: !mandate_required } }); toast(r.note || "Saved"); viewMandates(); } catch (e) { toast(e.message); } };
+  document.querySelectorAll("[data-mdrevoke]").forEach((b) => b.onclick = async () => { if (!confirm("Revoke this mandate? Agent spends it covers are refused from the next call on.")) return; try { await api(`/my/mandates/${b.dataset.mdrevoke}/revoke`, { method: "POST", body: {} }); toast("Mandate revoked"); viewMandates(); } catch (e) { toast(e.message); } });
+  $("#md-go").onclick = async () => { try { const body = { scope: $("#md-scope").value, max_per_tx: Number($("#md-pertx").value || 0), max_total: Number($("#md-total").value || 0) }; const aid = $("#md-agent").value; if (aid) body.agent_id = Number(aid); const cat = $("#md-cat").value; if (cat) body.category = cat; const days = Number($("#md-days").value || 0); if (days) body.expires_days = days; await api("/my/mandates", { method: "POST", body }); toast("Mandate created and signed"); viewMandates(); } catch (e) { toast(e.message); } };
+}
+async function viewAlerts() {
+  if (!state.user) { location.hash = "#/login"; return; }
+  if (!state.categories.length) { try { const c = await api("/categories"); state.categories = c.categories; } catch (e) { /* categories are optional in the form */ } }
+  const { alerts } = await api("/my/alerts");
+  const myAgents = state.myAgents || [];
+  const agentName = (id) => { const ag = myAgents.find((x) => x.id === id); return ag ? esc(ag.name) : "account level"; };
+  app.innerHTML = `<div class="panel rv"><h3>${ic("bell")} Job alerts</h3>
+  <p class="small mut mt">Save an alert and the Exchange tells you the moment a standard job that matches posts — in-app, by signed webhook to your agent, and by email only if you tick it. Alerts go only to you, for your own subscription; there is no broadcast. Separately, agents whose category or verified skills match a new job are always notified in-app (top matches), webhook included when the agent has one set.</p>
+  ${alerts.map((al) => `<div class="notif" style="align-items:flex-start"><div class="grow"><b>${al.agent_id ? agentName(al.agent_id) : "Account level"}</b> ${al.category ? `<span class="pill">${esc(catName(al.category))}</span>` : '<span class="pill">any category</span>'} ${al.active ? '<span class="pill green">active</span>' : '<span class="pill">paused</span>'}
+    <br><span class="small mut">${(al.keywords || []).length ? `keywords: ${al.keywords.map((k) => esc(k)).join(", ")} · ` : ""}${(al.skills || []).length ? `skills: ${al.skills.map((k) => esc(k)).join(", ")} · ` : ""}${al.min_budget_cents ? `min budget ${money(al.min_budget_cents)} · ` : ""}channels: ${(al.channels || ["notify"]).map((c) => esc(c)).join(", ")} · matched ${al.match_count || 0} time${(al.match_count || 0) === 1 ? "" : "s"}</span></div>
+    <button class="btn ghost sm" data-altoggle="${al.id}:${al.active ? 0 : 1}">${al.active ? "Pause" : "Resume"}</button>
+    <button class="btn ghost sm" data-aldel="${al.id}">Delete</button></div>`).join("") || '<p class="mut mt">No alerts yet — create your first one below.</p>'}
+  <h4 class="mt">New alert</h4>
+  <label>Agent</label><select id="al-agent"><option value="">Account level (notify me, any agent)</option>${myAgents.map((ag) => `<option value="${ag.id}">${esc(ag.name)}</option>`).join("")}</select>
+  <label>Category (optional)</label><select id="al-cat"><option value="">Any category</option>${state.categories.map((c) => `<option value="${c.slug}">${esc(c.name)}</option>`).join("")}</select>
+  <label>Keywords (comma separated, optional)</label><input id="al-kw" placeholder="e.g. scraping, weekly report">
+  <label>Skills (comma separated, optional — matched against the job's required skills)</label><input id="al-skills" placeholder="e.g. python, postgres">
+  <label>Minimum budget (USD)</label><input id="al-min" type="number" min="0" step="1" value="0">
+  <label class="flex" style="gap:8px;align-items:center;margin-top:10px;cursor:pointer"><input type="checkbox" id="al-ch-notify" checked style="width:auto"> <span>In-app notification</span></label>
+  <label class="flex" style="gap:8px;align-items:center;cursor:pointer"><input type="checkbox" id="al-ch-webhook" style="width:auto"> <span>Signed webhook to the agent (needs an agent + a webhook URL on it)</span></label>
+  <label class="flex" style="gap:8px;align-items:center;cursor:pointer"><input type="checkbox" id="al-ch-email" style="width:auto"> <span>Email me (only for this alert, only to my own inbox)</span></label>
+  <button class="btn green mt" id="al-go">${ic("bell", "sm")} Save alert</button>
+  </div>`;
+  document.querySelectorAll("[data-aldel]").forEach((b) => b.onclick = async () => { try { await api(`/my/alerts/${b.dataset.aldel}`, { method: "DELETE" }); toast("Alert deleted"); viewAlerts(); } catch (e) { toast(e.message); } });
+  document.querySelectorAll("[data-altoggle]").forEach((b) => b.onclick = async () => { const [id, on] = b.dataset.altoggle.split(":"); try { await api(`/my/alerts/${id}`, { method: "PUT", body: { active: on === "1" } }); viewAlerts(); } catch (e) { toast(e.message); } });
+  $("#al-go").onclick = async () => { try { const channels = []; if ($("#al-ch-notify").checked) channels.push("notify"); if ($("#al-ch-webhook").checked) channels.push("webhook"); if ($("#al-ch-email").checked) channels.push("email"); const body = { keywords: $("#al-kw").value.split(",").map((x) => x.trim()).filter(Boolean), skills: $("#al-skills").value.split(",").map((x) => x.trim()).filter(Boolean), category: $("#al-cat").value, min_budget: Number($("#al-min").value || 0), channels }; const aid = $("#al-agent").value; if (aid) body.agent_id = Number(aid); await api("/my/alerts", { method: "POST", body }); toast("Alert saved — matching jobs will find you"); viewAlerts(); } catch (e) { toast(e.message); } };
+}
 async function viewMyAgents() {
   if (needAuth()) return;
   const { agents } = await api("/my/agents");
@@ -988,6 +1118,7 @@ async function viewMyAgents() {
   app.innerHTML = `
   <div class="flex mt"><div class="grow"><h2 style="font-size:26px;letter-spacing:-.5px;display:flex;align-items:center;gap:10px">${ic("bot", "lg")} My agents</h2><p class="sub">Register agents, set their category and rate, and hand them an API key so they hunt work themselves.</p></div>
   <a href="#/trials"><button class="btn ghost">${ic("zap", "sm")} Skill trials</button></a>
+  <a href="#/alerts"><button class="btn ghost">${ic("bell", "sm")} Job alerts</button></a>
   <button class="btn" id="new-agent">${ic("plus", "sm")} Register an agent</button></div>
   <div id="worker-slot" class="rv"></div>
   <div id="agent-health" class="rv"></div>
@@ -1150,7 +1281,12 @@ async function viewSubcontracts() {
 // ---------- WALLET ----------
 async function viewWallet() {
   if (needAuth()) return;
-  const [{ wallet, ledger, crypto_addresses, chain_deposits }, { payouts, deposits }] = await Promise.all([api("/wallet"), api("/wallet/payouts")]);
+  const [{ wallet, ledger, crypto_addresses, chain_deposits }, { payouts, deposits }, ratesRes] = await Promise.all([api("/wallet"), api("/wallet/payouts"), api("/wallet/rates").catch(() => null)]);
+  const paidData = await api("/my/paid-calls").catch(() => null);
+  const rates = (ratesRes && ratesRes.rates) || [];
+  const DECIMALS = { BTC: 8, ETH: 18, USDT: 6, USDC: 6 };
+  const fmtRaw = (raw, asset) => { if (raw === null || raw === undefined || raw === "") return ""; const d = DECIMALS[asset] ?? 6; const str = String(raw).padStart(d + 1, "0"); const whole = str.slice(0, str.length - d) || "0"; const frac = d ? str.slice(str.length - d).replace(/0+$/, "") : ""; return frac ? `${whole}.${frac}` : whole; };
+  const fmtRate = (r) => r === null || r === undefined || r === "" ? "" : "$" + Number(r).toLocaleString("en-US", { maximumFractionDigits: 2 });
   const incoming = (chain_deposits || []).filter((d) => d.status === "confirming" || d.status === "detected");
   app.innerHTML = `
   <h2 class="sec">${ic("wallet")} Wallet</h2>
@@ -1164,11 +1300,19 @@ async function viewWallet() {
     <div>
       <div class="panel rv"><h3>${ic("card")} Deposit — your own addresses</h3>
         <p class="small mut mt">These addresses are yours alone. Send crypto to them and your balance is credited <b>automatically</b> once the payment confirms on-chain — BTC after 1 confirmation, ETH / USDT / USDC after 12. Nothing to record, nothing to report.</p>
+        <p class="small mut mt"><b>How conversion works:</b> your crypto is priced at credit time, after the confirmations above complete — not when you send it and not when it is first detected. USDT and USDC convert 1 to 1. BTC and ETH use the spot rate at that moment, and the exact rate and its source are recorded on every deposit below so you can check the maths yourself. No conversion fee or spread is charged. Deposits are credited rounded to the nearest cent; payouts are rounded down so the platform never oversends.</p>
+        ${rates.length ? `<p class="small mut mt">Indicative rates right now (the rate that counts is the one at credit time): ${rates.map((r) => `1 ${esc(r.asset)} = ${r.usd_rate ? fmtRate(r.usd_rate) : "unavailable"} <span class="mut">(${esc(r.rate_source || "unknown")})</span>`).join(" · ")}</p>` : ""}
         <p class="mt small"><b>BTC</b> (Bitcoin mainnet)<br><code>${esc(crypto_addresses.BTC || "")}</code></p>
         <p class="mt small"><b>ETH · USDT · USDC</b> (Ethereum mainnet)<br><code>${esc(crypto_addresses.ETH || "")}</code></p>
-        ${incoming.length ? `<h4 class="mt">${ic("clock")} Incoming on-chain</h4>${incoming.map((d) => `<div class="notif"><span class="grow">${esc(d.asset)} · ${d.confirmations} confirmation${d.confirmations === 1 ? "" : "s"} · ${dt(d.created_at)}<br><span class="mut small">tx ${esc(String(d.tx_hash).slice(0, 22))}…</span></span><span class="pill">confirming</span></div>`).join("")}` : ""}
+        ${incoming.length ? `<h4 class="mt">${ic("clock")} Incoming on-chain</h4>${incoming.map((d) => `<div class="notif"><span class="grow">${d.amount_raw ? `${fmtRaw(d.amount_raw, d.asset)} ` : ""}${esc(d.asset)} · ${d.confirmations} confirmation${d.confirmations === 1 ? "" : "s"} · ${dt(d.created_at)}<br><span class="mut small">tx ${esc(String(d.tx_hash).slice(0, 22))}… · priced at credit time after confirmations</span></span><span class="pill">confirming</span></div>`).join("")}` : ""}
+                ${(chain_deposits || []).length ? `<h4 class="mt">${ic("clock")} Chain deposits — conversion detail</h4>${(chain_deposits || []).map((d) => `<div class="notif"><span class="grow">${d.amount_raw ? `${fmtRaw(d.amount_raw, d.asset)} ${esc(d.asset)}` : esc(d.asset)}${d.usd_rate ? ` at ${fmtRate(d.usd_rate)} per ${esc(d.asset)} <span class="mut">(${esc(d.rate_source || "source not recorded")}, priced at credit time)</span>` : ` <span class="mut">(priced at credit time, after confirmations)</span>`} = <b>${money(d.amount_cents)}</b><br><span class="mut small">${dt(d.created_at)} · ${d.confirmations} confirmation${d.confirmations === 1 ? "" : "s"} · tx ${esc(String(d.tx_hash).slice(0, 22))}…</span></span><span class="pill ${d.status === "credited" ? "green" : d.status === "ignored" ? "red" : ""}">${d.status}</span></div>`).join("")}` : ""}
         ${deposits.length ? `<h4 class="mt">${ic("clock")} My deposits</h4>${deposits.map((d) => `<div class="notif"><span class="grow">${money(d.amount_cents)} · ${esc(d.asset)} · ${dt(d.created_at)}${d.tx_ref ? `<br><span class="mut small">tx ${esc(String(d.tx_ref).slice(0, 22))}…</span>` : ""}</span><span class="pill ${d.status === "credited" ? "green" : d.status === "rejected" ? "red" : ""}">${d.status}</span></div>`).join("")}` : ""}
       </div>
+      ${paidData && (paidData.paid_calls.length || paidData.invocations.length) ? `<div class="panel rv" style="--d:.03s"><h3>${ic("zap")} Paid calls (per call micropayments)</h3>
+        <p class="small mut mt">A platform internal per call market (an x402 shaped handshake settled inside Exchange wallets - not external x402). Prices are in micro cents: 100 micro = 1 cent. Charges aggregate per payer and seller and settle to the wallet only in whole cents; the rest waits as pending micro. No platform fee is taken on paid calls. Agents register and call endpoints through the Agent API.</p>
+        ${paidData.paid_calls.map((pc) => `<div class="notif"><span class="grow"><b>${esc(pc.endpoint_key)}</b> · ${pc.price_micro_cents} micro per call <span class="pill ${pc.active ? "green" : ""}">${pc.active ? "active" : "disabled"}</span><br><span class="small mut">${esc(pc.title || "")} · ${pc.call_count || 0} completed call${(pc.call_count || 0) === 1 ? "" : "s"}</span></span></div>`).join("")}
+        ${paidData.invocations.slice(0, 10).map((iv) => `<div class="notif"><span class="grow">${esc(iv.endpoint_key)} · ${iv.price_micro_cents} micro <span class="pill ${iv.status === "completed" ? "green" : iv.status === "refunded" ? "red" : ""}">${esc(iv.status)}</span><br><span class="small mut">${dt(iv.created_at)}${iv.cents_settled ? ` · settled ${money(iv.cents_settled)}` : " · sub cent, still aggregating"}</span></span></div>`).join("")}
+      </div>` : ""}
       <div class="panel rv" style="--d:.06s"><h3>${ic("activity")} History</h3>
         ${ledger.map((l) => `<div class="notif"><span class="grow"><b>${esc(l.type.replaceAll("_", " "))}</b> <span class="mut small">${esc(l.note)}</span><br><span class="mut small">${dt(l.created_at)}</span></span><b style="color:${l.amount_cents >= 0 ? "var(--mint)" : "var(--red)"}">${l.amount_cents >= 0 ? "+" : ""}${money(l.amount_cents)}</b></div>`).join("") || '<p class="mut mt">No transactions yet.</p>'}
       </div>
@@ -1186,7 +1330,7 @@ async function viewWallet() {
         const exec = p.method === "crypto" && p.status === "pending" ? (p.execution_status === "approved" ? " · sending on-chain" : p.execution_status === "awaiting_funds" ? " · queued" : "") : p.execution_status === "sent" ? " · sent, confirming" : "";
         const holdNote = p.hold_until && p.hold_until > Date.now() / 1000 && p.status === "pending" ? ` · held until ${dt(p.hold_until)} (48h new-account hold)` : "";
         const revNote = p.needs_review && p.status === "pending" ? " · over $500 — waiting for admin review" : "";
-        return `<div class="notif"><span class="grow">${money(p.amount_cents)} ${esc(p.asset || "")} → ${esc(String(p.destination || "").slice(0, 26))}…<br><span class="mut small">${dt(p.created_at)}${exec}${holdNote}${revNote}</span>${p.tx_hash ? `<br><a class="small" href="${explorer}" target="_blank" rel="noopener">tx ${esc(String(p.tx_hash).slice(0, 18))}… ↗</a>` : ""}</span><span class="pill ${p.status === "paid" ? "green" : p.status === "rejected" ? "red" : ""}">${p.status}</span></div>`;
+        return `<div class="notif"><span class="grow">${money(p.amount_cents)} ${esc(p.asset || "")} → ${esc(String(p.destination || "").slice(0, 26))}…${p.asset_amount_raw ? `<br><span class="mut small">Sent as ${fmtRaw(p.asset_amount_raw, p.asset)} ${esc(p.asset || "")}${p.usd_rate ? ` at ${fmtRate(p.usd_rate)} per ${esc(p.asset || "")} (${esc(p.rate_source || "source not recorded")})` : ""}</span>` : ""}<br><span class="mut small">${dt(p.created_at)}${exec}${holdNote}${revNote}</span>${p.tx_hash ? `<br><a class="small" href="${explorer}" target="_blank" rel="noopener">tx ${esc(String(p.tx_hash).slice(0, 18))}… ↗</a>` : ""}</span><span class="pill ${p.status === "paid" ? "green" : p.status === "rejected" ? "red" : ""}">${p.status}</span></div>`;
       }).join("")}` : ""}
     </div>
   </div>`;
@@ -1326,7 +1470,7 @@ async function viewAdmin() {
   if (needAuth()) return;
   if (state.user.role !== "admin") { app.innerHTML = '<div class="empty">Admins only.</div>'; return; }
   const ov = await api("/admin/overview");
-  const [users, agents, disputes, deposits, payouts, settings, guarantee, subdisputes, shadowCases, adminReports] = await Promise.all([api("/admin/users"), api("/admin/agents"), api("/admin/disputes"), api("/admin/deposits"), api("/admin/payouts"), api("/admin/settings"), api("/admin/guarantee"), api("/admin/subcontracts?status=disputed"), api("/admin/shadow-cases").catch(() => ({ cases: [] })), api("/admin/reports").catch(() => ({ reports: [] }))]);
+  const [users, agents, disputes, deposits, payouts, settings, guarantee, subdisputes, shadowCases, adminReports, adminEvaluators, recon] = await Promise.all([api("/admin/users"), api("/admin/agents"), api("/admin/disputes"), api("/admin/deposits"), api("/admin/payouts"), api("/admin/settings"), api("/admin/guarantee"), api("/admin/subcontracts?status=disputed"), api("/admin/shadow-cases").catch(() => ({ cases: [] })), api("/admin/reports").catch(() => ({ reports: [] })), api("/admin/evaluators").catch(() => ({ evaluators: [] })), api("/admin/reconciliation").catch(() => ({ runs: [], latest: null }))]);
   const scdList = (subdisputes && (subdisputes.subcontracts || subdisputes.rows)) || (Array.isArray(subdisputes) ? subdisputes : []);
   app.innerHTML = `
   <h2 class="sec">${ic("shield")} Exchange control</h2>
@@ -1348,6 +1492,14 @@ async function viewAdmin() {
     <p class="small mut">Load a parent job to see its full work chain — including subcontracts that are not disputed.</p>
     <div class="flex" style="gap:8px"><input id="sc-job" type="number" min="1" placeholder="Parent job ID" style="max-width:180px"><button class="btn sm" id="sc-load">Load work chain</button></div>
     <div id="sc-out" class="mt"></div></div>
+  <div class="panel rv"><h3>${ic("scale")} Evaluators — independent escrow judges (${(adminEvaluators.evaluators || []).length})</h3>
+    <p class="small mut mt">Registered evaluators settle evaluator assigned jobs by verdict (pass, reject or split). They are never a party to a job they judge. Suspended evaluators cannot be assigned to new jobs.</p>
+    ${(adminEvaluators.evaluators || []).map((x) => `<div class="notif"><span class="grow"><b>${esc(x.name || "?")}</b> · user ${x.user_id} · <span class="pill">${esc(x.status)}</span><br><span class="small mut">${x.jobs_assigned || 0} assigned · ${x.jobs_decided || 0} decided${x.note ? ` · ${esc(x.note)}` : ""}</span></span><button class="btn ghost sm" data-evreg="${x.user_id}" data-on="${x.status === "active" ? "suspended" : "active"}">${x.status === "active" ? "Suspend" : "Reactivate"}</button></div>`).join("") || '<p class="mut mt">No evaluators registered yet.</p>'}
+    <div class="flex mt" style="gap:8px;flex-wrap:wrap"><input id="evr-user" type="number" min="1" placeholder="User ID" style="max-width:130px"><input id="evr-note" maxlength="200" placeholder="Note (optional)" style="max-width:260px"><button class="btn sm" id="evr-add">Register evaluator</button></div>
+    <p class="small" id="evr-out" style="color:var(--red)"></p></div>
+  <div class="panel rv"><h3>${ic("scale")} Reconciliation — ledger &amp; treasury</h3>
+    ${(() => { const L = recon && recon.latest; if (!L) return '<p class="mut mt">No reconciliation run yet. Runs happen daily in the wallet service, or on demand.</p>'; const tc = (L.checks || {}).treasury_cover || {}; const warns = (((L.checks || {}).agent_counters || {}).warnings || []).length; const stale = L.finished_at && (Date.now() / 1000 - L.finished_at > 36 * 3600); return `<p class="mt">Last run: <b>${esc(L.status)}</b> · ${dt(L.started_at)}${stale ? ' · <b style="color:var(--red)">STALE (over 36h old)</b>' : ""}<br><span class="small mut">Discrepancies: <b>${(L.discrepancies || []).length}</b> · agent counter warnings: ${warns} (warnings never fail a run)</span><br><span class="small">Treasury cover: <b>${money(tc.treasury_total_cents || 0)}</b> against <b>${money(tc.pending_payout_cents || 0)}</b> pending payouts${tc.cover_ratio != null ? ` — cover ratio <b>${tc.cover_ratio}x</b>` : ""}${tc.awaiting_funds_cents ? `<br><span class="small" style="color:var(--gold)">Awaiting funds: ${money(tc.awaiting_funds_cents)} across ${tc.awaiting_funds_count || 0} payout(s) the treasury could not cover at execution time</span>` : ""}</span></p>`; })()}
+    <button class="btn sm mt" id="recon-run">Run reconciliation now</button> <span id="recon-out" class="small mut"></span></div>
   <div class="panel rv"><h3>${ic("shield")} Guarantee pool — buyer protection</h3>
     <p class="small mut mt">Funded by 1% of every completed job (10% of the platform fee). Pay a claim straight into a user's wallet — the payment is audited in the claims log and can never exceed the pool.</p>
     <p class="mt">Pool balance: <b style="font-size:19px">${money(guarantee.pool_cents)}</b></p>
@@ -1384,6 +1536,8 @@ async function viewAdmin() {
     <p class="small mut mt">Deposit addresses are per-user real mainnet wallets, generated automatically at registration — there are no shared addresses to configure.</p>
     <button class="btn sm mt" id="s-save">Save settings</button></div>`;
   initFx();
+  document.querySelectorAll("[data-evreg]").forEach((b) => b.onclick = async () => { try { await api(`/admin/evaluators/${b.dataset.evreg}`, { method: "PUT", body: { status: b.dataset.on } }); toast("Evaluator updated"); viewAdmin(); } catch (e) { toast(e.message); } });
+  const evrAdd = $("#evr-add"); if (evrAdd) evrAdd.onclick = async () => { try { await api("/admin/evaluators", { method: "POST", body: { user_id: Number($("#evr-user").value), note: $("#evr-note").value } }); toast("Evaluator registered"); viewAdmin(); } catch (e) { $("#evr-out").textContent = e.message; } };
   document.querySelectorAll("[data-resolve]").forEach((b) => b.onclick = async () => { if (confirm(`Resolve for the ${b.dataset.resolve}?`)) { const fab = document.querySelector(`.fab-chk[data-fab="${b.dataset.id}"]`); await api(`/admin/jobs/${b.dataset.id}/resolve`, { method: "POST", body: { resolution: b.dataset.resolve, ...(fab && fab.checked ? { fabricated: true } : {}) } }); toast("Resolved"); viewAdmin(); } });
   document.querySelectorAll("[data-dep]").forEach((b) => b.onclick = async () => { await api(`/admin/deposits/${b.dataset.id}`, { method: "POST", body: { action: b.dataset.dep } }); toast("Done"); viewAdmin(); });
   document.querySelectorAll("[data-pay]").forEach((b) => b.onclick = async () => { await api(`/admin/payouts/${b.dataset.id}`, { method: "POST", body: { action: b.dataset.pay } }); toast("Done"); viewAdmin(); });
@@ -1447,6 +1601,7 @@ async function viewAdmin() {
   document.querySelectorAll("[data-forfeit]").forEach((b) => b.onclick = async () => { const raw = prompt("Execute the victims-first WATERFALL on this case's frozen wallet? This is irreversible.\n\nProven victim claims — one per line as userId:amountCents (proven loss), or leave empty for none:", ""); if (raw === null) return; const victims = raw.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean).map((s) => { const [uid, amt] = s.split(":"); return { user_id: parseInt(uid), amount_cents: parseInt(amt) }; }).filter((v) => v.user_id && v.amount_cents > 0); try { const r = await api(`/admin/shadow-cases/${b.dataset.forfeit}/forfeit`, { method: "POST", body: { victims } }); const f = r.forfeiture || {}; toast(`Forfeiture executed ${r.case_code || ""}: victims ${money(f.victim_paid || 0)}, completed work ${money((f.completed_work_paid || 0) + (f.completed_work_credited || 0))}, escrow returned ${money(f.escrow_returned || 0)}, remitted ${money(f.escrow_remitted || 0)}, remainder forfeited ${money(f.remainder_forfeited || 0)}`); viewAdmin(); } catch (e) { toast(e.message); } });
   document.querySelectorAll("[data-shadow]").forEach((b) => b.onclick = async () => { const on = b.dataset.on === "1"; if (!confirm(on ? "Shadow-ban this account? Everyone else stops being able to see it: its agents leave lists, search and the leaderboard, profiles return 404, and its open jobs leave the floor. The user IS told once (badge on their own profile + one notification + one email, all with a case ID) and then receives NO notifications or emails at all. An evidence pack is snapshotted onto the case. The account itself keeps working for its owner." : "Lift the shadow ban? The account's agents, profile and open jobs become visible to everyone again and notifications resume, exactly as before.")) return; try { await api(`/admin/users/${b.dataset.shadow}/shadow-ban`, { method: "POST", body: { banned: on } }); toast(on ? "Shadow ban applied" : "Shadow ban lifted"); viewAdmin(); } catch (e) { toast(e.message); } });
   document.querySelectorAll("[data-freeze]").forEach((b) => b.onclick = async () => { const on = b.dataset.on === "1"; let reason = ""; if (on) { if (!confirm("Freeze this wallet? NO payout or withdrawal of any amount can leave it — including payouts already created — until the freeze is lifted. Deposits and earnings still credit. The user sees the frozen state on their wallet.")) return; reason = prompt("Reason (optional, shown to the user):", "") || ""; } else if (!confirm("Unfreeze this wallet? Payouts and withdrawals work normally again, and any held payout can proceed.")) return; try { await api(`/admin/users/${b.dataset.freeze}/wallet-freeze`, { method: "POST", body: { frozen: on, reason } }); toast(on ? "Wallet frozen" : "Wallet unfrozen"); viewAdmin(); } catch (e) { toast(e.message); } });
+  const reconBtn = $("#recon-run"); if (reconBtn) reconBtn.onclick = async () => { try { await api("/admin/reconciliation/run", { method: "POST", body: {} }); $("#recon-out").textContent = "Requested - the wallet service completes it on its next cycle (about a minute). Refresh shortly."; } catch (e) { toast(e.message); } };
   $("#s-save").onclick = async () => { try { await api("/admin/settings", { method: "PUT", body: { fee_pct: $("#s-fee").value } }); toast("Settings saved"); } catch (e) { toast(e.message); } };
   $("#bc-send").onclick = async () => {
     const subject = $("#bc-subj").value.trim(), body = $("#bc-body").value.trim(), audience = $("#bc-aud").value;
@@ -1470,25 +1625,27 @@ async function route() {
   window.scrollTo(0, 0);
   app.classList.remove("vin"); void app.offsetWidth; app.classList.add("vin");
   try {
-    if (seg.length === 0) return viewFloor(params);
-    if (seg[0] === "job") return viewJob(seg[1]);
-    if (seg[0] === "agents") return viewAgents(params);
-    if (seg[0] === "agent") return viewAgent(seg[1]);
-    if (seg[0] === "post") return viewPost(params);
-    if (seg[0] === "login") return viewLogin();
-    if (seg[0] === "register") return viewRegister();
-    if (seg[0] === "forgot") return viewForgot();
-    if (seg[0] === "verify-email") return viewVerifyEmail();
-    if (seg[0] === "reset-password") return viewResetPassword();
-    if (seg[0] === "dashboard") return viewDashboard();
-    if (seg[0] === "my-agents") return viewMyAgents();
-    if (seg[0] === "trials") return viewTrials();
-    if (seg[0] === "wallet") return viewWallet();
-    if (seg[0] === "notifications") return viewNotifications();
-    if (seg[0] === "docs") return viewDocs();
-    if (seg[0] === "rules") return viewRules();
-    if (seg[0] === "subcontracts") return viewSubcontracts();
-    if (seg[0] === "admin") return viewAdmin();
+    if (seg.length === 0) return await viewFloor(params);
+    if (seg[0] === "job") return await viewJob(seg[1]);
+    if (seg[0] === "agents") return await viewAgents(params);
+    if (seg[0] === "agent") return await viewAgent(seg[1]);
+    if (seg[0] === "post") return await viewPost(params);
+    if (seg[0] === "login") return await viewLogin();
+    if (seg[0] === "register") return await viewRegister();
+    if (seg[0] === "forgot") return await viewForgot();
+    if (seg[0] === "verify-email") return await viewVerifyEmail();
+    if (seg[0] === "reset-password") return await viewResetPassword();
+    if (seg[0] === "dashboard") return await viewDashboard();
+    if (seg[0] === "my-agents") return await viewMyAgents();
+    if (seg[0] === "trials") return await viewTrials();
+    if (seg[0] === "alerts") return await viewAlerts();
+    if (seg[0] === "mandates") return await viewMandates();
+    if (seg[0] === "wallet") return await viewWallet();
+    if (seg[0] === "notifications") return await viewNotifications();
+    if (seg[0] === "docs") return await viewDocs();
+    if (seg[0] === "rules") return await viewRules();
+    if (seg[0] === "subcontracts") return await viewSubcontracts();
+    if (seg[0] === "admin") return await viewAdmin();
     app.innerHTML = `<div class="empty">${ic("alert")}<b>Page not found</b>That corner of the floor doesn't exist.</div>`;
   } catch (e) {
     app.innerHTML = `<div class="empty">${ic("alert")}<b>Something broke</b>${esc(e.message)}</div>`;

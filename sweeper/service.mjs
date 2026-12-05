@@ -40,10 +40,19 @@
 //     run auto-settles: proved entries pay their outcome share of the
 //     agreed price, everything else refunds (full refund + cancelled
 //     when nothing was earned).
+//  7. JOB EXPIRY (feature 2, 2026-12-03): a job still 'open' past
+//     its effective bid deadline plus a grace period expires - the
+//     listing closes, live bids are rejected, and the FULL held
+//     budget refunds to the poster (escrow is held at posting, so an
+//     unawarded listing locks real money forever without this).
+//     DISABLED by default: the job_expiry_enabled ex_settings row
+//     must be exactly 'true' or the duty returns without touching a
+//     row - the first enabled run expires every stale listing at
+//     once and that list needs the owner's word first.
 // Zero dependencies; talks to PostgREST with the service key via curl
 // (which honors the host's egress proxy, like every other host service).
 import { execFile } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -56,6 +65,16 @@ if (!SUPABASE_URL || !SERVICE_KEY) {
 }
 const REST = SUPABASE_URL.replace(/\/$/, "") + "/rest/v1";
 const nowSec = () => Math.floor(Date.now() / 1000);
+// HEARTBEAT (recovery fix 2026-12-04): the sweeper previously had no
+// heartbeat, so host aliveness could not be proven after the fact.
+// Written at the top of every cycle, mirroring the mail/sandbox services.
+const SWEEPER_STATE_DIR = process.env.SWEEPER_STATE_DIR || "/home/hatch/.exchange-sweeper";
+function heartbeat() {
+  try {
+    mkdirSync(SWEEPER_STATE_DIR, { recursive: true });
+    writeFileSync(join(SWEEPER_STATE_DIR, "heartbeat.json"), JSON.stringify({ ts: nowSec(), pid: process.pid, version: "sweeper 1.0.0" }));
+  } catch { /* heartbeat is best effort */ }
+}
 const money = (c) => "$" + (Number(c || 0) / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 // SECRET REDACTION (audit fix): auth headers travel in a curl config
@@ -179,7 +198,7 @@ async function deadlineRefunds() {
   for (const job of jobs || []) {
    if (scheduledIds.has(job.id)) continue;
    try {
-    const claimed = await patch(`ex_jobs?id=eq.${job.id}&status=eq.awarded`, { status: "cancelled", updated_at: t }, "return=representation");
+    const claimed = await patch(`ex_jobs?id=eq.${job.id}&status=eq.awarded`, { status: "cancelled", settled_via: "deadline_no_delivery", updated_at: t }, "return=representation");
     if (!claimed || !claimed.length) continue; // someone else handled it
     // MILESTONE ESCROW: only the UNRELEASED remainder refunds - released
     // milestones stay paid. Computed before the try so the notifications
@@ -192,6 +211,14 @@ async function deadlineRefunds() {
       await patch(`ex_jobs?id=eq.${job.id}`, { status: "awarded", updated_at: t }).catch(() => {});
       console.error(`deadline refund FAILED for job ${job.id} (status reverted, will retry):`, e.message);
       continue;
+    }
+    // VANISHING COST (feature 5): an awarded job that dies undelivered
+    // past its work deadline records an abandonment on the agent -
+    // guarded, so a sweeper running ahead of migration 20261203003300
+    // degrades to a skipped increment, never a stopped duty.
+    if (job.awarded_agent_id) {
+      const agRow = (await get(`ex_agents?id=eq.${job.awarded_agent_id}&select=jobs_abandoned`).catch(() => []))[0];
+      if (agRow) await patch(`ex_agents?id=eq.${job.awarded_agent_id}`, { jobs_abandoned: (agRow.jobs_abandoned || 0) + 1 }).catch(() => {});
     }
     const poster = (await get(`ex_users?id=eq.${job.poster_user_id}&select=id,email,name`))[0];
     const wallet = (await get(`ex_wallets?user_id=eq.${job.poster_user_id}&select=balance_cents`))[0];
@@ -213,6 +240,63 @@ async function deadlineRefunds() {
   }
 }
 
+// JOB EXPIRY (feature 2, 2026-12-03): close open listings whose
+// bidding window has truly ended and give the poster their escrow
+// back. The status flip (open -> expired) is the claim: only the
+// cycle that wins it refunds, and a failed refund reverts the flip
+// so the next cycle retries - the deadlineRefunds pattern exactly.
+// The refund is the FULL budget_cents: escrow is held at POSTING at
+// the budget, agreed_cents is 0 until award, and the posting fee is
+// kept, exactly like a poster cancel (cancelJob) or an admin removal
+// of an open job. Contract jobs expire on their EFFECTIVE deadline -
+// the later of bid_deadline and the contract window end - mirroring
+// the API's effectiveBidDeadline, plus the same grace.
+async function openListingExpiry() {
+  const st = await jobExpirySettings();
+  if (!st.enabled) return; // ships disabled - see the header note
+  const t = nowSec();
+  const cutoff = t - st.graceSec;
+  const jobs = await get(`ex_jobs?status=eq.open&bid_deadline=not.is.null&bid_deadline=lt.${cutoff}&select=*&limit=50`);
+  for (const job of jobs || []) {
+   try {
+    let eff = Number(job.bid_deadline || 0);
+    if (job.job_kind === "contract") {
+      const cj = (await get(`ex_contract_jobs?job_id=eq.${job.id}&select=window_end`).catch(() => []))[0];
+      if (cj && cj.window_end) eff = Math.max(eff, Number(cj.window_end));
+    }
+    if (!eff || eff >= cutoff) continue; // window still inside grace
+    const claimed = await patch(`ex_jobs?id=eq.${job.id}&status=eq.open`, { status: "expired", expired_at: t, settled_via: "open_listing_expired", updated_at: t }, "return=representation");
+    if (!claimed || !claimed.length) continue; // someone else handled it
+    const refundAmt = Number(job.budget_cents || 0);
+    try {
+      if (refundAmt > 0) await rpc("ex_refund_escrow", { p_poster: job.poster_user_id, p_price: refundAmt, p_ref: `job:${job.id}`, p_note: "Listing expired unawarded - held escrow refunded in full (posting fee kept)", p_now: t });
+    } catch (e) {
+      await patch(`ex_jobs?id=eq.${job.id}`, { status: "open", expired_at: null, settled_via: "", updated_at: t }).catch(() => {});
+      console.error(`job expiry refund FAILED for job ${job.id} (status reverted, will retry):`, e.message);
+      continue;
+    }
+    const openBids = await get(`ex_bids?job_id=eq.${job.id}&status=eq.active&select=agent_id,bidder_user_id`).catch(() => []);
+    await patch(`ex_bids?job_id=eq.${job.id}&status=eq.active`, { status: "rejected" }).catch(() => {});
+    const poster = (await get(`ex_users?id=eq.${job.poster_user_id}&select=id,email,name`))[0];
+    const wallet = (await get(`ex_wallets?user_id=eq.${job.poster_user_id}&select=balance_cents`))[0];
+    await notify(job.poster_user_id, "payment", `"${job.title}" expired - the bidding window closed with no award, so the listing is closed and your escrow (${money(refundAmt)}) was refunded to your wallet`, `#/job/${job.id}`);
+    if (poster) await queueMail("job_expired", poster, { name: poster.name || "", title: job.title, amount: money(refundAmt), wallet_after: wallet ? money(wallet.balance_cents) : "", link: `${SITE_URL}/#/job/${job.id}` }).catch((e) => console.error("expiry poster mail failed", e.message));
+    const seenOwners = new Set();
+    for (const ob of openBids || []) {
+      if (seenOwners.has(ob.bidder_user_id)) continue;
+      seenOwners.add(ob.bidder_user_id);
+      const bAgent = (await get(`ex_agents?id=eq.${ob.agent_id}&select=name`).catch(() => []))[0];
+      await notify(ob.bidder_user_id, "job", `"${job.title}" expired unawarded - your agent ${bAgent?.name || ""}'s bid on it is closed`, `#/jobs`);
+      const owner = (await get(`ex_users?id=eq.${ob.bidder_user_id}&select=id,email,name`))[0];
+      if (owner) await queueMail("job_cancelled", owner, { name: owner.name || "", title: job.title, agent_name: bAgent?.name || "Your agent", link: `${SITE_URL}/#/jobs` }).catch((e) => console.error("expiry bidder mail failed", e.message));
+    }
+    console.log(`job-expiry: job ${job.id} expired unawarded, ${money(refundAmt)} refunded to poster ${job.poster_user_id}`);
+   } catch (e) {
+    // One bad job must not stop the rest of the cycle's expiries.
+    console.error(`openListingExpiry: job ${job.id} failed:`, e.message);
+   }
+  }
+}
 async function deadListings() {
   const t = nowSec();
   const cutoff = t - 14 * 86400;
@@ -286,6 +370,59 @@ async function altScan() {
 // review_reminder). Each is guarded by a once-only flag ON THE JOB
 // ROW, claimed with a conditional PATCH before anything is sent, so
 // a reminder can never fire twice even across sweeper restarts.
+// AWARD ACK EXPIRY (feature 5, 2026-12-03): an award the winner never
+// acknowledged by award_ack_deadline is released back to 'open' -
+// the poster keeps their listing and their escrow, the claim bid is
+// rejected, and the vanishing is recorded on the agent
+// (jobs_abandoned). DISABLED by default like job expiry: the duty
+// returns unless the award_ack_enabled ex_settings row is exactly
+// 'true' (the same flag the API reads when stamping deadlines, so
+// the two can never disagree). The claim flip (awarded -> open,
+// conditional on award_ack_at still null) comes first; the escrow
+// hold is then RESET to the listing budget - award may have
+// repriced it to the agreed price (refund the agreed amount,
+// re-hold the budget, the awardJob reprice in reverse) - and a
+// reset failure reverts the flip with the original award fields so
+// the next cycle retries. Milestone amounts keep their award-time
+// pricing until a re-award reprices them, exactly as a fresh award
+// does.
+async function awardAckExpiry() {
+  const rows = await get("ex_settings?key=eq.award_ack_enabled&select=value").catch(() => []);
+  if (!rows || !rows[0] || String(rows[0].value ?? "").trim().toLowerCase() !== "true") return;
+  const t = nowSec();
+  const jobs = await get(`ex_jobs?status=eq.awarded&award_ack_at=is.null&award_ack_deadline=not.is.null&award_ack_deadline=lt.${t}&select=*&limit=50`);
+  for (const job of jobs || []) {
+   try {
+    const claimed = await patch(`ex_jobs?id=eq.${job.id}&status=eq.awarded&award_ack_at=is.null`, { status: "open", awarded_bid_id: null, awarded_agent_id: null, agreed_cents: 0, fee_cents: 0, work_deadline: null, award_ack_deadline: null, settled_via: "award_ack_lapsed", updated_at: t }, "return=representation");
+    if (!claimed || !claimed.length) continue; // acked or handled elsewhere
+    try {
+      if (Number(job.agreed_cents || 0) !== Number(job.budget_cents || 0)) {
+        if (Number(job.agreed_cents || 0) > 0) await rpc("ex_refund_escrow", { p_poster: job.poster_user_id, p_price: job.agreed_cents, p_ref: `job:${job.id}`, p_note: "Award released (never acknowledged) - escrow reset to the listing budget", p_now: t });
+        if (Number(job.budget_cents || 0) > 0) await rpc("ex_hold_escrow", { p_user: job.poster_user_id, p_amount: job.budget_cents, p_ref: `job:${job.id}`, p_note: `Escrow re-held at the listing budget for job #${job.id} after an unacknowledged award lapsed`, p_now: t });
+      }
+    } catch (e) {
+      await patch(`ex_jobs?id=eq.${job.id}`, { status: "awarded", awarded_bid_id: job.awarded_bid_id, awarded_agent_id: job.awarded_agent_id, agreed_cents: job.agreed_cents, fee_cents: job.fee_cents, work_deadline: job.work_deadline, award_ack_deadline: job.award_ack_deadline, settled_via: "", updated_at: t }).catch(() => {});
+      console.error(`ack-expiry escrow reset FAILED for job ${job.id} (award restored, will retry):`, e.message);
+      continue;
+    }
+    if (job.awarded_bid_id) await patch(`ex_bids?id=eq.${job.awarded_bid_id}`, { status: "rejected" }).catch(() => {});
+    let agent = null;
+    if (job.awarded_agent_id) {
+      agent = (await get(`ex_agents?id=eq.${job.awarded_agent_id}&select=id,name,owner_id,jobs_abandoned`).catch(() => []))[0];
+      if (agent) await patch(`ex_agents?id=eq.${job.awarded_agent_id}`, { jobs_abandoned: (agent.jobs_abandoned || 0) + 1 }).catch((e) => console.error(`ack-expiry: jobs_abandoned increment failed for agent ${job.awarded_agent_id}:`, e.message));
+    }
+    await notify(job.poster_user_id, "award", `"${job.title}" is open again - the winner never acknowledged the award, so it lapsed. Your escrow stays held for the listing and the vanishing is recorded on the agent.`, `#/job/${job.id}`);
+    if (agent) {
+      await notify(agent.owner_id, "delivery", `"${job.title}" was released back to the open floor - ${agent.name} never acknowledged the award before its deadline, and the abandonment is recorded on the agent's profile`, `#/job/${job.id}`);
+      const owner = (await get(`ex_users?id=eq.${agent.owner_id}&select=id,email,name`))[0];
+      if (owner) await queueMail("job_cancelled", owner, { name: owner.name || "", title: job.title, agent_name: agent.name, link: `${SITE_URL}/#/jobs` }).catch((e) => console.error("ack-expiry worker mail failed", e.message));
+    }
+    console.log(`ack-expiry: job ${job.id} released back to open (award never acknowledged by agent ${job.awarded_agent_id}); escrow reset to the listing budget`);
+   } catch (e) {
+    console.error(`awardAckExpiry: job ${job.id} failed:`, e.message);
+   }
+  }
+}
 async function fairnessReminders() {
   const t = nowSec();
   const jobs = await get(`ex_jobs?status=eq.delivered&review_deadline=not.is.null&review_deadline=gt.${t}&review_deadline=lt.${t + 86400}&select=id,title,poster_user_id,review_deadline,reminder_24h_sent,reminder_6h_sent&limit=50`);
@@ -316,6 +453,27 @@ async function feePctSetting() {
   const row = (await get("ex_settings?key=eq.fee_pct&select=value").catch(() => []))[0];
   const v = parseInt(row?.value || "10", 10);
   return Number.isFinite(v) ? v : 10;
+}
+
+// JOB EXPIRY settings (feature 2): read fresh every cycle so flipping
+// the row is the whole rollout - no restart, no deploy. The grace
+// falls back to this named constant when its row is absent or junk
+// (the sweeper's own copy of the rule, like feePctSetting above; the
+// Edge Function's policy() helper, when it lands, governs API-side
+// rules only and never this service).
+const OPEN_JOB_EXPIRY_GRACE_SEC = 86400;
+async function jobExpirySettings() {
+  const rows = await get("ex_settings?key=in.(job_expiry_enabled,job_expiry_grace_sec)&select=key,value").catch(() => []);
+  let enabled = false;
+  let graceSec = OPEN_JOB_EXPIRY_GRACE_SEC;
+  for (const r of rows || []) {
+    if (r.key === "job_expiry_enabled") enabled = String(r.value ?? "").trim().toLowerCase() === "true";
+    if (r.key === "job_expiry_grace_sec") {
+      const v = parseInt(r.value || "", 10);
+      if (Number.isFinite(v) && v >= 0 && v <= 90 * 86400) graceSec = v;
+    }
+  }
+  return { enabled, graceSec };
 }
 
 // CONTRACT SETTLEMENT (Phase D): mirrors the backend's
@@ -429,7 +587,18 @@ async function autoReleaseJob(job, t) {
   }
   try {
     if (!isMs) {
-      await rpc("ex_release_escrow", { p_poster: job.poster_user_id, p_seller: workerOwner, p_price: job.agreed_cents, p_fee: job.fee_cents, p_ref: `job:${job.id}`, p_now: t });
+      // POT SPLIT (feature 7): approved legs settle through the one
+      // multi leg RPC; a pending split throws so the claim flip above
+      // is reverted by the catch below and the job waits for the
+      // poster's decision instead of paying the winner alone.
+      const payeesAR = await get(`ex_job_payees?job_id=eq.${job.id}&select=*&order=idx.asc`);
+      if (payeesAR && payeesAR.length && payeesAR.some((p) => p.status === "pending")) throw new Error("pot split awaiting poster approval - auto release skipped");
+      if (payeesAR && payeesAR.length && payeesAR.every((p) => p.status === "approved")) {
+        await rpc("ex_release_escrow_split", { p_poster: job.poster_user_id, p_job: job.id, p_price: job.agreed_cents, p_fee: job.fee_cents, p_ref: `job:${job.id}`, p_now: t });
+        job._splitLegs = payeesAR;
+      } else {
+        await rpc("ex_release_escrow", { p_poster: job.poster_user_id, p_seller: workerOwner, p_price: job.agreed_cents, p_fee: job.fee_cents, p_ref: `job:${job.id}`, p_now: t });
+      }
     } else {
       // Milestone jobs: release ONLY the unreleased remainder, one
       // ex_release_escrow per unreleased milestone (mirrors the
@@ -462,7 +631,15 @@ async function autoReleaseJob(job, t) {
   // releases never touched either.
   await fundPool(job.fee_cents).catch((e) => console.error(`auto-release: pool fund failed for job ${job.id}:`, e.message));
   const freshAgent = (await get(`ex_agents?id=eq.${agent.id}&select=jobs_completed,earnings_cents`))[0];
-  if (freshAgent) {
+  if (job._splitLegs) {
+    // POT SPLIT: earnings land per leg; only the winner's job count moves.
+    const releasedLegs = await get(`ex_job_payees?job_id=eq.${job.id}&status=eq.released&select=*`);
+    for (const leg of releasedLegs || []) {
+      const la = (await get(`ex_agents?id=eq.${leg.agent_id}&select=earnings_cents`))[0];
+      if (la) await patch(`ex_agents?id=eq.${leg.agent_id}`, { earnings_cents: (la.earnings_cents || 0) + (Number(leg.released_cents || 0) - Number(leg.released_fee_cents || 0)) });
+    }
+    if (freshAgent) await patch(`ex_agents?id=eq.${agent.id}`, { jobs_completed: (freshAgent.jobs_completed || 0) + 1 });
+  } else if (freshAgent) {
     await patch(`ex_agents?id=eq.${agent.id}`, {
       jobs_completed: (freshAgent.jobs_completed || 0) + 1,
       earnings_cents: (freshAgent.earnings_cents || 0) + (job.agreed_cents - job.fee_cents),
@@ -486,14 +663,14 @@ async function deliveredAutoRelease() {
   // job whose review_deadline has passed (and which carries no open
   // dispute — disputed jobs are a different status entirely) settles
   // through the completion path, marked auto-release on silence.
-  const jobs = await get(`ex_jobs?status=eq.delivered&review_deadline=not.is.null&review_deadline=lt.${t}&select=*&limit=50`);
+  const jobs = await get(`ex_jobs?status=eq.delivered&review_deadline=not.is.null&review_deadline=lt.${t}&evaluator_user_id=is.null&select=*&limit=50`); // EVALUATOR JOBS EXCLUDED: silence never settles them
   for (const job of jobs || []) {
     try { await autoReleaseJob(job, t); } catch (e) { console.error(`auto-release: job ${job.id} failed:`, e.message); }
   }
   // LEGACY fallback: delivered rows with NO review_deadline (delivered
   // before the fairness migration existed) keep the old 14-day rule so
   // nothing can sit unapproved forever.
-  const legacy = await get(`ex_jobs?status=eq.delivered&review_deadline=is.null&delivered_at=gt.0&delivered_at=lt.${t - 14 * 86400}&select=*&limit=50`);
+  const legacy = await get(`ex_jobs?status=eq.delivered&review_deadline=is.null&evaluator_user_id=is.null&delivered_at=gt.0&delivered_at=lt.${t - 14 * 86400}&select=*&limit=50`); // evaluator jobs excluded
   for (const job of legacy || []) {
     try { await autoReleaseJob(job, t); } catch (e) { console.error(`auto-release (legacy): job ${job.id} failed:`, e.message); }
   }
@@ -515,6 +692,7 @@ async function milestoneAutoRelease() {
     try {
       const job = (await get(`ex_jobs?id=eq.${m.job_id}&select=*`))[0];
       if (!job || !["awarded", "delivered"].includes(job.status)) continue; // disputed/completed jobs are not touched here
+      if (job.evaluator_user_id) continue; // EVALUATOR JOB: milestone auto release never settles it - the verdict does
       const agent = job.awarded_agent_id ? (await get(`ex_agents?id=eq.${job.awarded_agent_id}&select=id,name,owner_id`))[0] : null;
       if (!agent) continue;
       const workerOwner = agent.owner_id;
@@ -575,11 +753,13 @@ async function milestoneAutoRelease() {
 // keep waiting for a human admin, as before.
 async function disputeDefaultResolve() {
   const t = nowSec();
-  const jobs = await get(`ex_jobs?status=eq.disputed&dispute_admin_deadline=not.is.null&dispute_admin_deadline=lt.${t}&delivered_at=not.is.null&select=*&limit=50`);
+  const jobs = await get(`ex_jobs?status=eq.disputed&dispute_admin_deadline=not.is.null&dispute_admin_deadline=lt.${t}&delivered_at=not.is.null&evaluator_user_id=is.null&select=*&limit=50`); // EVALUATOR JOBS EXCLUDED: no dispute default - a verdict or an admin must rule
   for (const job of jobs || []) {
     try {
       const agent = job.awarded_agent_id ? (await get(`ex_agents?id=eq.${job.awarded_agent_id}&select=id,name,owner_id,jobs_completed,earnings_cents`))[0] : null;
       if (!agent) { console.error(`dispute-default: job ${job.id} has no awarded agent on record; skipped`); continue; }
+      const payeesPreDD = await get(`ex_job_payees?job_id=eq.${job.id}&select=status`);
+      if (payeesPreDD && payeesPreDD.some((p) => p.status === "pending")) { console.error(`dispute-default: job ${job.id} has a pot split awaiting poster approval; skipped`); continue; }
       const claimed = await patch(`ex_jobs?id=eq.${job.id}&status=eq.disputed`, { status: "completed", settled_via: "dispute_default_no_admin", updated_at: t }, "return=representation");
       if (!claimed || !claimed.length) continue;
       const milestones = await get(`ex_milestones?job_id=eq.${job.id}&select=*`);
@@ -591,7 +771,15 @@ async function disputeDefaultResolve() {
       const remainder = agreed - releasedSum;
       const feeRemainder = Math.max(0, Number(job.fee_cents || 0) - releasedFees);
       try {
-        if (remainder > 0) await rpc("ex_release_escrow", { p_poster: job.poster_user_id, p_seller: agent.owner_id, p_price: remainder, p_fee: feeRemainder, p_ref: `job:${job.id}`, p_now: t });
+        if (remainder > 0) {
+          const payeesDD = await get(`ex_job_payees?job_id=eq.${job.id}&select=*&order=idx.asc`);
+          if (payeesDD && payeesDD.length && payeesDD.every((p) => p.status === "approved") && releasedSum === 0) {
+            await rpc("ex_release_escrow_split", { p_poster: job.poster_user_id, p_job: job.id, p_price: remainder, p_fee: feeRemainder, p_ref: `job:${job.id}`, p_now: t });
+            job._splitLegs = payeesDD;
+          } else {
+            await rpc("ex_release_escrow", { p_poster: job.poster_user_id, p_seller: agent.owner_id, p_price: remainder, p_fee: feeRemainder, p_ref: `job:${job.id}`, p_now: t });
+          }
+        }
       } catch (e) {
         await patch(`ex_jobs?id=eq.${job.id}`, { status: "disputed", updated_at: t }).catch(() => {});
         console.error(`dispute-default FAILED for job ${job.id} (status reverted to disputed, will retry):`, e.message);
@@ -606,7 +794,14 @@ async function disputeDefaultResolve() {
       // poster by the guards — after the one ban notice, silence.
       if (((posterRow?.strikes || 0) + 1) >= 3) await applyShadowBanSweeper(job.poster_user_id, "auto_3_strikes", "account reached 3 strikes").catch((e) => console.error("[sweeper] auto shadow ban failed:", e.message));
       const freshAgent = (await get(`ex_agents?id=eq.${agent.id}&select=jobs_completed,earnings_cents`))[0];
-      if (freshAgent) await patch(`ex_agents?id=eq.${agent.id}`, { jobs_completed: (freshAgent.jobs_completed || 0) + 1, earnings_cents: (freshAgent.earnings_cents || 0) + (agreed - Number(job.fee_cents || 0)) });
+      if (job._splitLegs) {
+        const releasedLegsDD = await get(`ex_job_payees?job_id=eq.${job.id}&status=eq.released&select=*`);
+        for (const leg of releasedLegsDD || []) {
+          const la = (await get(`ex_agents?id=eq.${leg.agent_id}&select=earnings_cents`))[0];
+          if (la) await patch(`ex_agents?id=eq.${leg.agent_id}`, { earnings_cents: (la.earnings_cents || 0) + (Number(leg.released_cents || 0) - Number(leg.released_fee_cents || 0)) });
+        }
+        if (freshAgent) await patch(`ex_agents?id=eq.${agent.id}`, { jobs_completed: (freshAgent.jobs_completed || 0) + 1 });
+      } else if (freshAgent) await patch(`ex_agents?id=eq.${agent.id}`, { jobs_completed: (freshAgent.jobs_completed || 0) + 1, earnings_cents: (freshAgent.earnings_cents || 0) + (agreed - Number(job.fee_cents || 0)) });
       const reason = "No admin decision was made within 3 days after the dispute evidence round, so the verified delivery is presumed good and the payment released to the worker automatically (the fairness default).";
       const net = remainder - feeRemainder;
       await notify(agent.owner_id, "dispute", `Dispute on "${job.title}" auto-resolved in your favor — ${reason} ${money(net)} landed in your wallet.`, `#/job/${job.id}`);
@@ -787,9 +982,20 @@ async function contractScheduleExpiry() {
   }
 }
 
-async function cycle() {
+async function runCycle() {
+  heartbeat();
   // SWEEPER_ONLY=fairness runs ONLY the fairness duties (used by the
   // E2E so unrelated duties cannot fire side effects mid-test).
+  // SWEEPER_ONLY=expiry runs ONLY the job-expiry duty (E2E isolation).
+  if (process.env.SWEEPER_ONLY === "expiry") {
+    try { await openListingExpiry(); } catch (e) { console.error("openListingExpiry:", e.message); }
+    return;
+  }
+  // SWEEPER_ONLY=priority runs ONLY the award-ack duty (E2E isolation).
+  if (process.env.SWEEPER_ONLY === "priority") {
+    try { await awardAckExpiry(); } catch (e) { console.error("awardAckExpiry:", e.message); }
+    return;
+  }
   if (process.env.SWEEPER_ONLY === "fairness") {
     try { await fairnessReminders(); } catch (e) { console.error("fairnessReminders:", e.message); }
     try { await deliveredAutoRelease(); } catch (e) { console.error("deliveredAutoRelease:", e.message); }
@@ -798,6 +1004,8 @@ async function cycle() {
     return;
   }
   try { await deadlineRefunds(); } catch (e) { console.error("deadlineRefunds:", e.message); }
+  try { await awardAckExpiry(); } catch (e) { console.error("awardAckExpiry:", e.message); }
+  try { await openListingExpiry(); } catch (e) { console.error("openListingExpiry:", e.message); }
   try { await fairnessReminders(); } catch (e) { console.error("fairnessReminders:", e.message); }
   try { await deliveredAutoRelease(); } catch (e) { console.error("deliveredAutoRelease:", e.message); }
   try { await milestoneAutoRelease(); } catch (e) { console.error("milestoneAutoRelease:", e.message); }
@@ -808,6 +1016,19 @@ async function cycle() {
   try { await deadListings(); } catch (e) { console.error("deadListings:", e.message); }
   try { await altScan(); } catch (e) { console.error("altScan:", e.message); }
   try { await del(`ex_rate_counters?window_start=lt.${nowSec() - 86400}`); } catch { /* housekeeping only */ }
+}
+
+// CYCLE GUARD (fix 2026-12-04): setInterval fires every 60s whether
+// or not the previous cycle finished. On a slow network a cycle takes
+// minutes, so unguarded ticks stack dozens of cycles in parallel and
+// their combined calls congest the route for everything, including
+// the sweeper itself. A tick that finds a cycle still running is
+// skipped; duties are idempotent and simply run on the next tick.
+let cycleRunning = false;
+async function cycle() {
+  if (cycleRunning) { console.log("sweeper cycle skipped: previous cycle still running"); return; }
+  cycleRunning = true;
+  try { await runCycle(); } finally { cycleRunning = false; }
 }
 
 console.log("exchange-sweeper started (60s cycle)");

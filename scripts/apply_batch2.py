@@ -58,7 +58,7 @@ def replace_in_line(idx, old, new):
 # 1) IP/geo helpers after rateLimit's closing brace
 i = find("async function rateLimit")
 j = i
-while lines[j].strip() != "}":
+while lines[j] != "}":  # column-0 close only - an indented "}" is a nested block
     j += 1
 insert_after(j, """
 // ----- IP identity: no escaping punishment (owner's rule, 2026-10-26) ---
@@ -69,8 +69,15 @@ insert_after(j, """
 // accounts that share a banned address. A wallet balance never protects
 // a banned account - suspension locks every route.
 function clientIp(req: Request): string {
-  const xff = req.headers.get("x-forwarded-for") || "";
-  return xff.split(",")[0].trim() || (req.headers.get("cf-connecting-ip") || "").trim();
+  // cf-connecting-ip is set by Cloudflare (which fronts the API) to the
+  // address that actually connected to it - a client cannot spoof it.
+  // x-forwarded-for's first entry proved to be a rotating Cloudflare edge
+  // address in production, not the client; its LAST entry is the nearest
+  // gateway's view, used only when cf-connecting-ip is absent.
+  const cf = (req.headers.get("cf-connecting-ip") || "").trim();
+  if (cf) return cf;
+  const parts = (req.headers.get("x-forwarded-for") || "").split(",").map((s) => s.trim()).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : "";
 }
 function isPrivateIp(ip: string): boolean {
   return !ip || ip === "127.0.0.1" || ip === "::1" || ip.startsWith("10.") || ip.startsWith("192.168.") || /^172\\.(1[6-9]|2\\d|3[01])\\./.test(ip);

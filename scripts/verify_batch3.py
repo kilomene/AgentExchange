@@ -4,7 +4,7 @@ standing order: no job posts (they broadcast email), no web registrations
 (they queue verification mail). Uses /agent/register (sends no mail),
 in-app-only flows, and asserts the ex_outbox row count never changes.
 Prints scene ids as JSON for cleanup."""
-import base64, hashlib, hmac, json, subprocess, time, urllib.request
+import base64, hashlib, hmac, json, subprocess, sys, time, urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -190,3 +190,4 @@ check("ZERO emails queued by this verification", OB1 == OB0, f"outbox {OB0} -> {
 fails = [n for n, ok in results if not ok]
 print(f"\nRESULT: {len(results) - len(fails)} passed, {len(fails)} failed")
 print(json.dumps({"owner": OWNER, "agents": [AG, EXTRA0, EXTRA1, EXTRA2], "payouts": [P1, P2]}))
+sys.exit(1 if fails else 0)

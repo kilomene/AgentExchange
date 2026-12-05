@@ -24,7 +24,7 @@ pauth = base64.b64encode(
 
 
 def tunnel_sock():
-    s = socket.create_connection((proxy.hostname, proxy.port), timeout=20)
+    s = socket.create_connection((proxy.hostname, proxy.port), timeout=60)
     req = (
         f"CONNECT {target[0]}:{target[1]} HTTP/1.1\r\nHost: {target[0]}:{target[1]}\r\n"
         f"Proxy-Authorization: Basic {pauth}\r\nProxy-Connection: keep-alive\r\n\r\n"
@@ -78,14 +78,37 @@ def serve():
 
 threading.Thread(target=serve, daemon=True).start()
 
-conn = psycopg2.connect(
-    host="127.0.0.1", port=15434, dbname="postgres", user="postgres",
-    password=env["SUPABASE_DB_PASSWORD"], sslmode="prefer", connect_timeout=25,
-)
-conn.autocommit = True
-cur = conn.cursor()
-for path in sys.argv[1:]:
-    cur.execute(open(path).read())
-    print("APPLIED", path)
-conn.close()
+# Transport retry (recovery fix 2026-12-04): the proxy tunnel drops
+# connects and mid-query connections on a bad night, and a single
+# failure used to kill the caller (the verify suites assert on
+# "APPLIED"). Connect with a timeout and retry the whole batch on
+# connection-level errors. Statement-level SQL errors are NOT
+# retried - they are real and must surface.
+import time as _time
+
+def _connect():
+    return psycopg2.connect(
+        host="127.0.0.1", port=15434, dbname="postgres", user="postgres",
+        password=env["SUPABASE_DB_PASSWORD"], sslmode="prefer", connect_timeout=60,
+        options="-c statement_timeout=240000",
+    )
+
+_last_err = None
+for _attempt in range(30):
+    try:
+        conn = _connect()
+        conn.autocommit = True
+        cur = conn.cursor()
+        for path in sys.argv[1:]:
+            cur.execute(open(path).read())
+            print("APPLIED", path)
+        conn.close()
+        _last_err = None
+        break
+    except psycopg2.OperationalError as e:
+        _last_err = e
+        print("apply_sql: connection attempt %d failed; retrying" % (_attempt + 1), file=sys.stderr)
+        _time.sleep(10 * (_attempt + 1))
+if _last_err is not None:
+    raise _last_err
 listener.close()

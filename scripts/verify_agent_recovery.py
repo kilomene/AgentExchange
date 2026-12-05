@@ -23,6 +23,7 @@ the baselines must come back byte-identical; PAUSE is removed LAST.
 import json
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -47,7 +48,16 @@ def check(name, cond, detail=""):
 
 
 def curl(args, inp=None):
-    return subprocess.run(["curl", "-s"] + args, input=inp, capture_output=True).stdout.decode()
+    # Transport retry (recovery fix 2026-12-04): the egress proxy drops
+    # individual calls; one dropped call must not kill the suite. Retry
+    # only on curl-level failure with no output received.
+    r = None
+    for attempt in range(5):
+        r = subprocess.run(["curl", "-s", "--max-time", "180"] + args, input=inp, capture_output=True)
+        if r.returncode == 0 or r.stdout:
+            break
+        time.sleep(5 * (attempt + 1))
+    return r.stdout.decode()
 
 
 def rest(path, method="GET", body=None):
@@ -214,3 +224,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    sys.exit(1 if any(not ok for _, ok in RESULTS) else 0)

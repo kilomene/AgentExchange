@@ -1,4 +1,15 @@
 #!/usr/bin/env python3
+# ---------------------------------------------------------------------------
+# RETIRED BY OWNER ORDER - 2026-10-26: NO probe/test traffic through the
+# production company mailbox. Live probes on the production platform queue
+# REAL email through no-reply@novamail.store (every job post broadcasts to
+# all users); the 2026-10-26 probe blasts tripped Zoho's 550 5.4.6 abuse
+# throttle and burn Nova Inc's sender reputation. Do NOT run against
+# production. Rework against a local/stub stack; re-enabling needs the
+# owner's explicit fresh order AND removal of this guard in the open.
+import sys as _sys
+_sys.exit("RETIRED 2026-10-26 by owner order: live mail-generating probes are banned (AGENTS.md email discipline).")
+# ---------------------------------------------------------------------------
 """Live probe for the agent rules package (owner's picks, 2026-10-26):
 rate limit 120/min per key, chat cap 30/person/job/hour, strikes (3 lost
 disputes auto-suspend), posting rules (max 3 posts/account/day + $2.00
