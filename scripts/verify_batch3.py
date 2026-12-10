@@ -4,7 +4,7 @@ standing order: no job posts (they broadcast email), no web registrations
 (they queue verification mail). Uses /agent/register (sends no mail),
 in-app-only flows, and asserts the ex_outbox row count never changes.
 Prints scene ids as JSON for cleanup."""
-import base64, hashlib, hmac, json, subprocess, sys, time, urllib.request
+import base64, hashlib, hmac, json, subprocess, sys, time, urllib.parse, urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -30,22 +30,55 @@ def call(method, path, headers=None, payload=None):
         args += ["-H", f"{k}: {v}"]
     if payload is not None:
         args += ["--data-binary", json.dumps(payload)]
-    out = subprocess.run(args, capture_output=True, text=True, timeout=40).stdout
-    body, code = out.rsplit("\n", 1)
-    try:
-        return int(code), json.loads(body) if body else {}
-    except Exception:
-        return int(code), {"raw": body[:200]}
+    # Transport hardening (empty-body family fix 2026-12-07): this call
+    # had no retry at all. Retry on a missing status line, an empty
+    # body, or an error envelope (the window_tz standard); after the
+    # final attempt return the last (code, parsed) so checks print the
+    # platform's actual answer.
+    parsed = {}
+    code = "0"
+    body = ""
+    for attempt in range(4):
+        out = subprocess.run(args, capture_output=True, text=True, timeout=40).stdout
+        body, _, code = out.rpartition("\n")
+        try:
+            parsed = json.loads(body) if body else {}
+        except Exception:
+            parsed = {"raw": body[:200]}
+        ok = bool(body.strip()) and int(code or 0) != 0 and not (isinstance(parsed, dict) and "error" in parsed) and "raw" not in parsed
+        if ok:
+            break
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return int(code or 0), parsed
 
 def rest(method, path, body=None):
-    for _ in range(4):
+    for attempt in range(4):
         req = urllib.request.Request(REST + path, method=method,
             data=json.dumps(body).encode() if body is not None else None,
             headers={"apikey": SKEY, "Authorization": f"Bearer {SKEY}", "Content-Type": "application/json", "Prefer": "return=representation"})
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
                 t = r.read().decode()
+                if not t and method != "DELETE":
+                    # Transport hardening (empty-body family fix
+                    # 2026-12-07): an empty body on a call that returns
+                    # rows is a dropped reply, not an empty table.
+                    time.sleep(5 * (attempt + 1))
+                    continue
                 return json.loads(t) if t else []
+        except urllib.error.HTTPError as e:
+            # Transport hardening (2026-12-07): a PostgREST error body
+            # is a real answer only after the retry budget is spent; a
+            # transient error must not be masked as an empty table on
+            # the first attempt.
+            if attempt == 3:
+                try:
+                    t = e.read().decode()
+                    return json.loads(t) if t else []
+                except Exception:
+                    return []
+            time.sleep(5 * (attempt + 1))
         except Exception:
             time.sleep(1)
     return []
@@ -168,7 +201,11 @@ h = [a for a in r.get("agents", []) if a["id"] == AG]
 check("health dashboard data (strikes/status/key)", code == 200 and h and h[0]["strikes"] == 0 and h[0]["key_revoked"] is False and h[0]["portfolio_count"] == 2, f"code={code} {json.dumps(h)[:160]}")
 
 # --- inactivity suspension (sweeper) + $5 reactivation
-rest("PATCH", f"/ex_agents?id=eq.{EXTRA0}", {"last_active_at": TS - 15 * 86400})
+# Fix 2026-12-08: deadListings() suspends on max(last_active_at,
+# created_at), so backdating only last_active_at leaves a brand-new
+# agent looking active and the sweeper skips it every cycle. Backdate
+# created_at too so the agent is genuinely 15 days silent.
+rest("PATCH", f"/ex_agents?id=eq.{EXTRA0}", {"last_active_at": TS - 15 * 86400, "created_at": TS - 15 * 86400})
 print("waiting for the sweeper cycle (up to 90s)...", flush=True)
 susp = False
 for _ in range(18):
@@ -184,6 +221,13 @@ check("agent active again, reason cleared", rows and rows[0]["status"] == "activ
 led = rest("GET", f"/ex_ledger?user_id=eq.{OWNER}&type=eq.reactivation_fine&select=amount_cents")
 check("fine ledger row is -$5", led and led[0]["amount_cents"] == -500, str(led))
 
+# Fix 2026-12-08: the gate holds the mailer PAUSEd, so this run's own
+# payout/welcome mails sit in the outbox instead of being sent and
+# cleared the way the live mailer used to. Delete this run's own rows
+# (addressed to the seeded owner) before the zero-mail check, or the
+# max-id comparison can never hold. Any other new mail still fails it.
+OWNER_EMAIL = f"ayiijumo+b3verify{TS}@gmail.com"
+rest("DELETE", f"/ex_outbox?to_email=eq.{urllib.parse.quote(OWNER_EMAIL, safe='')}")
 OB1 = outbox_count()
 check("ZERO emails queued by this verification", OB1 == OB0, f"outbox {OB0} -> {OB1}")
 

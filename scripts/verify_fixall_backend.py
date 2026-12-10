@@ -476,10 +476,17 @@ def main():
         # ---------- B16: reset on suspended account ----------
         print("== B16 suspended reset ==", flush=True)
         uS = seed_user(ts, "suspended", suspended=True); users.append(uS["id"]); my_emails.add(uS["_email"])
+        # B16 token expiry is anchored at check time, not suite start
+        # (recovery fix 2026-12-05): on a stalling network the suite can
+        # take over an hour to reach this section, and a token seeded
+        # with ts + 3600 had already expired, so the API answered with
+        # the expiry error instead of "account suspended". The product
+        # is correct; the test was wrong. No product change.
+        now16 = int(time.time())
         raw_token = f"fixall-reset-token-{ts}-0123456789abcdef"
         rest("ex_email_tokens", method="POST", body={"user_id": uS["id"], "kind": "reset",
                                                      "token_hash": hashlib.sha256(raw_token.encode()).hexdigest(),
-                                                     "expires_at": ts + 3600, "created_at": ts})
+                                                     "expires_at": now16 + 3600, "created_at": now16})
         r = api("/auth/reset", "POST", {"token": raw_token, "password": "brandnewpass1"})
         check("B16 reset for suspended account refused", r.get("error") == "account suspended", str(r))
 

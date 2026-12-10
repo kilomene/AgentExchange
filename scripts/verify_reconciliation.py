@@ -75,11 +75,24 @@ def rest(path, method="GET", body=None):
             "-H", f"apikey: {SRK}", "-H", f"Authorization: Bearer {SRK}",
             "-H", "Content-Type: application/json"]
     data = json.dumps(body) if body is not None else None
-    out = curl(args, data)
-    try:
-        return json.loads(out) if out.strip() else []
-    except json.JSONDecodeError:
-        return {"raw": out[:300]}
+    # Transport hardening (empty-body family fix 2026-12-07): a dropped
+    # body must not masquerade as an empty read (rest_all would take it
+    # as the end of the ledger). Retry on an empty body, a decode
+    # error, or a PostgREST error dict; after the final attempt fall
+    # back to the old returns.
+    last = []
+    for attempt in range(4):
+        out = curl(args, data)
+        try:
+            last = json.loads(out) if out.strip() else []
+            bad = isinstance(last, dict) and "code" in last and "message" in last
+            if out.strip() and not bad:
+                return last
+        except json.JSONDecodeError:
+            last = {"raw": out[:300]}
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return last
 
 
 def rest_all(path):
@@ -99,12 +112,26 @@ def api(path, key=None, body=None, method="POST"):
             "-H", "Content-Type: application/json"]
     if key:
         args += ["-H", f"X-API-Key: {key}"]
-    out = curl(args, json.dumps(body) if body is not None else None)
-    text, _, code = out.rpartition("\n")
-    try:
-        return int(code), json.loads(text) if text.strip() else {}
-    except json.JSONDecodeError:
-        return int(code or 0), {"raw": text[:300]}
+    # Transport hardening (empty-body family fix 2026-12-07): retry the
+    # call when the status line is missing, the body is empty, or the
+    # body is an error envelope (the window_tz standard); after the
+    # final attempt return the last (code, parsed) so checks print the
+    # platform's actual answer.
+    parsed = {}
+    code = "0"
+    for attempt in range(4):
+        out = curl(args, json.dumps(body) if body is not None else None)
+        text, _, code = out.rpartition("\n")
+        try:
+            parsed = json.loads(text) if text.strip() else {}
+        except Exception:
+            parsed = {"raw": text[:300]}
+        ok = bool(text.strip()) and int(code or 0) != 0 and not (isinstance(parsed, dict) and "error" in parsed) and "raw" not in parsed and "_raw" not in parsed
+        if ok:
+            break
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return int(code or 0), parsed
 
 
 def wallet_totals():

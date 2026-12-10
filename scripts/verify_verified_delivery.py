@@ -83,11 +83,14 @@ def outbox_state():
 
 
 def main():
-    assert not PAUSE.exists(), "PAUSE already present - someone else paused the mailer; stop"
-    PAUSE.write_text("verify_verified_delivery\n")
+    pause_preexisting = PAUSE.exists()
+    print(f"mailer PAUSE in place (pre-existing: {pause_preexisting})")
+    if not pause_preexisting:
+        PAUSE.write_text("verify_verified_delivery\n")
     time.sleep(6)
     T0 = int(time.time()) - 5
     job_id = bid_id = None
+    completed = False
     w1_0, w4_0 = wallet(1), wallet(4)
     ob0 = outbox_state()
     ag0 = json.loads(rest("ex_agents?id=eq.13&select=jobs_completed,earnings_cents"))[0]
@@ -142,26 +145,66 @@ def main():
         print("evidence pack OK: bids", len(evd.get("bids", [])), "| agent", evd.get("awarded_agent", {}).get("name"))
 
         # complete as poster; money must land to the cent
-        out = curl(["-X", "POST", f"{API}/jobs/{job_id}/action",
-                    "-H", f"X-API-Key: {ADMIN_KEY}", "-H", "Content-Type: application/json",
-                    "-d", json.dumps({"action": "complete"})])
-        assert json.loads(out).get("job", {}).get("status") == "completed", out[:300]
+        # Fix 2026-12-09: completion is gated on the execution sandbox
+        # run for the delivery. On a slow route the run is still queued
+        # when the first complete lands and the API refuses with the
+        # sandbox error. Poll the complete action while that exact
+        # refusal comes back (bounded) instead of asserting on the
+        # first answer; Phase 1 passed on timing luck alone.
+        out = ""
+        for _ in range(24):
+            out = curl(["-X", "POST", f"{API}/jobs/{job_id}/action",
+                        "-H", f"X-API-Key: {ADMIN_KEY}", "-H", "Content-Type: application/json",
+                        "-d", json.dumps({"action": "complete"})])
+            if json.loads(out).get("job", {}).get("status") == "completed":
+                completed = True
+                break
+            if "still queued" not in out:
+                break
+            time.sleep(5)
+        assert completed, out[:300]
         w4_1 = wallet(4)
         assert w4_1[0] == w4_0[0] + (AMOUNT - FEE), (w4_0, w4_1)
         print(f"completion paid exactly: user4 {w4_0[0]} -> {w4_1[0]}")
         print("PASS: verified delivery E2E")
     finally:
         # reverse money + stats, delete every created row, prove baseline
+        # Fix 2026-12-09: the reversal must match what actually landed.
+        # The old finally reversed the payout leg unconditionally, so a
+        # run whose completion never landed (sandbox still queued) took
+        # 1350 from user4 that was never paid and left the founder hold
+        # stranded. Decide from live job state: completed means reverse
+        # the payout; not completed means return the held leg by hand.
         now_s = int(time.time())
+        completed_live = completed
+        if job_id and not completed_live:
+            rows = json.loads(rest(f"ex_jobs?id=eq.{job_id}&select=status"))
+            completed_live = bool(rows) and rows[0].get("status") == "completed"
         try:
-            sql(f"select ex_move_balance(4, -{AMOUNT - FEE}, 'test_reversal', 'verify:vd', 'reverse verify payout', {now_s});")
+            if completed_live:
+                sql(f"select ex_move_balance(4, -{AMOUNT - FEE}, 'test_reversal', 'verify:vd', 'reverse verify payout', {now_s});")
+                # The completion also paid the guarantee pool its cut,
+                # round of the fee times 0.10. Reverse it too, or the
+                # pool drifts up by the cut on every banked run. This
+                # was the second defect behind the pool drift found on
+                # 2026-12-09 after the sandbox kill.
+                sql(f"select ex_pool_adjust({-round(FEE * 0.10)});")
             sql(f"select ex_move_balance(1, {AMOUNT}, 'test_reversal', 'verify:vd', 'reverse verify hold', {now_s});")
+            if not completed_live:
+                w1_now = wallet(1)
+                rest("ex_wallets?user_id=eq.1", method="PATCH",
+                     body={"held_cents": w1_now[1] - AMOUNT})
         except Exception as e:
             print("money reversal note:", e)
         if job_id:
-            rest(f"ex_jobs?id=eq.{job_id}", method="DELETE")
+            # delivery runs FK-block the job row (job 1320 survived the
+            # 2026-12-06 run for exactly this reason); bids too. Delete
+            # children first, then the job.
+            rest(f"ex_delivery_runs?job_id=eq.{job_id}", method="DELETE")
         if bid_id:
             rest(f"ex_bids?id=eq.{bid_id}", method="DELETE")
+        if job_id:
+            rest(f"ex_jobs?id=eq.{job_id}", method="DELETE")
         for n in json.loads(rest(f"ex_notifications?created_at=gte.{T0}&select=id")):
             rest(f"ex_notifications?id=eq.{n['id']}", method="DELETE")
         for fd in json.loads(rest(f"ex_feed?created_at=gte.{T0}&select=id")):
@@ -179,8 +222,12 @@ def main():
         print(f"restored wallets: founder {w1_1} user4 {w4_1} outbox {ob1}")
         assert w1_1 == w1_0 and w4_1 == w4_0, (w1_0, w1_1, w4_0, w4_1)
         assert ob1 == ob0, (ob0, ob1)
-        PAUSE.unlink()
-        print("mailer unpaused; state fully restored")
+        if not pause_preexisting:
+            PAUSE.unlink()
+            print("mailer unpaused; state fully restored")
+        else:
+            assert PAUSE.exists()
+            print("PASS: gate-held PAUSE left in place")
 
 
 if __name__ == "__main__":

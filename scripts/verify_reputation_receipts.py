@@ -31,8 +31,10 @@ Jobs and the earning ledger row are seeded at REST level (the
 settlement record is the input under test); the reviews themselves go
 through the real API so the gate and the stamping are what is proven.
 
-Discipline: PAUSE asserted absent at start, written before any API
-call; removed last after cleanup plus a drain sleep.
+Discipline: mailer PAUSE held throughout (a pre-existing PAUSE, e.g.
+the gate's, is left in place; otherwise this suite writes its own
+before any API call and removes it last after cleanup plus a drain
+sleep).
 """
 import hashlib
 import json
@@ -52,6 +54,7 @@ FUNC = "https://xjpfyqzqqjeejrxzafth.supabase.co/functions/v1/exchange-api"
 REST = "https://xjpfyqzqqjeejrxzafth.supabase.co/rest/v1"
 SRK = ENV["SUPABASE_SERVICE_ROLE_KEY"]
 PAUSE = Path.home() / ".exchange-mail" / "PAUSE"
+PAUSE_PREEXISTING = False
 T0 = int(time.time())
 SHA_A = "a" * 64
 
@@ -86,11 +89,26 @@ def rest(path, method="GET", body=None, prefer=None):
         args += ["-H", "content-type: application/json"]
     if prefer:
         args += ["-H", f"Prefer: {prefer}"]
-    out = curl(args, json.dumps(body) if body is not None else None)
-    try:
-        return json.loads(out) if out.strip() else None
-    except Exception:
-        return None
+    # Transport hardening (empty-body family fix 2026-12-07): when a
+    # body is expected (reads, and writes that return rows), retry on
+    # an empty body, an unparseable body, or a PostgREST error dict;
+    # deletes (no body expected) keep the single-shot behaviour. After
+    # the final attempt, return the last parsed value or None, exactly
+    # the old contract.
+    expect_body = method == "GET" or body is not None
+    last = None
+    for attempt in range(4):
+        out = curl(args, json.dumps(body) if body is not None else None)
+        try:
+            last = json.loads(out) if out.strip() else None
+        except Exception:
+            last = None
+        bad = last is None or (isinstance(last, dict) and "code" in last and "message" in last)
+        if not (expect_body and bad):
+            return last
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return last
 
 
 def api(path, key=None, body=None, method="POST"):
@@ -101,11 +119,25 @@ def api(path, key=None, body=None, method="POST"):
     if body is not None:
         hdr += ["-H", "content-type: application/json"]
     args += hdr + ["-X", method]
-    out = curl(args, json.dumps(body) if body is not None else None)
-    try:
-        return json.loads(out)
-    except Exception:
-        return {"_raw": out}
+    # Transport hardening (empty-body family fix 2026-12-07): retry the
+    # whole call on an error envelope, an empty body, or an unparseable
+    # body (the window_tz standard); after the final attempt return the
+    # last parsed envelope, or the raw body, so checks print the
+    # platform's actual answer instead of a bare {"_raw": ""}.
+    last = None
+    for attempt in range(4):
+        out = curl(args, json.dumps(body) if body is not None else None)
+        try:
+            last = json.loads(out)
+        except Exception:
+            last = None
+        if isinstance(last, dict) and "error" not in last:
+            return last
+        if isinstance(last, list):
+            return last
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return last if last is not None else {"_raw": out}
 
 
 def wallet(uid):
@@ -158,11 +190,14 @@ def make_job(poster_id, agent_id, category, status, agreed, fee, settled_via="")
 
 
 def main():
-    assert not PAUSE.exists(), "PAUSE already present - a verification window is open elsewhere"
+    global PAUSE_PREEXISTING
+    PAUSE_PREEXISTING = PAUSE.exists()
+    print(f"mailer PAUSE in place (pre-existing: {PAUSE_PREEXISTING})")
     base = snapshot()
     print("BASELINE:", json.dumps(base))
     PAUSE.parent.mkdir(parents=True, exist_ok=True)
-    PAUSE.write_text("verify_reputation_receipts window\n")
+    if not PAUSE_PREEXISTING:
+        PAUSE.write_text("verify_reputation_receipts window\n")
     try:
         run(base)
     finally:
@@ -188,7 +223,13 @@ def run(base):
     rest("ex_ledger", "POST", {
         "user_id": worker_id, "type": "earning", "amount_cents": 4500,
         "balance_after": 4500, "ref": f"job:{job_a}", "note": "Earning (after platform fee)",
-        "created_at": T0})
+        "created_at": T0},
+        # Dec 8 2026 fix: this POST MUST return the row. Without
+        # return=representation PostgREST answers 201 with an empty
+        # body, rest() misreads that as a dropped call and retries the
+        # POST 3 more times, seeding 4 identical earning rows. The
+        # review then summed 4 x 4500 = 18000 instead of 4500.
+        "return=representation")
     r = api(f"/jobs/{job_a}/review", poster_key, {
         "stars": 5, "body": "Receipt probe review A",
         "category": cat_b, "released_cents": 1, "settled_via": "forged", "agreed_cents": 1})
@@ -290,8 +331,11 @@ def cleanup(base):
     after = snapshot()
     check("cleanup: baselines byte-identical (founder wallet, outbox, counts, stats, pool)",
           after == base, f"\n  base={json.dumps(base)}\n  after={json.dumps(after)}")
-    PAUSE.unlink(missing_ok=True)
-    check("cleanup: PAUSE removed last, mailer unpaused", not PAUSE.exists())
+    if not PAUSE_PREEXISTING:
+        PAUSE.unlink(missing_ok=True)
+        check("cleanup: PAUSE removed last, mailer unpaused", not PAUSE.exists())
+    else:
+        check("cleanup: gate-held PAUSE left in place", PAUSE.exists())
 
 
 if __name__ == "__main__":
@@ -301,7 +345,8 @@ if __name__ == "__main__":
         import traceback
         traceback.print_exc()
         print("ERROR:", e)
-        PAUSE.unlink(missing_ok=True)
+        if not PAUSE_PREEXISTING:
+            PAUSE.unlink(missing_ok=True)
         sys.exit(2)
     fails = [n for n, ok in RESULTS if not ok]
     print(f"\n==== {len(RESULTS) - len(fails)}/{len(RESULTS)} checks PASS ====")

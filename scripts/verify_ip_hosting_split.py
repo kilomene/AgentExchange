@@ -69,21 +69,67 @@ def rest(path, method="GET", body=None):
     a = ["-X", method, f"{REST}/{path}", "-H", f"apikey: {SRK}", "-H", f"Authorization: Bearer {SRK}"]
     if body is not None:
         a += ["-H", "Content-Type: application/json", "-H", "Prefer: return=representation", "-d", json.dumps(body)]
-    return curl(a)
+    # Transport hardening (empty-body family fix 2026-12-07): callers
+    # parse this string themselves; retry the call when a body is
+    # expected (reads, writes returning rows) and the reply is empty,
+    # unparseable, or a PostgREST/Edge error envelope, so a transient
+    # dropped body does not reach the caller as an empty string. After
+    # the final attempt return the last body as-is (the real answer).
+    expect_body = method == "GET" or body is not None
+    out = ""
+    for attempt in range(4):
+        out = curl(a)
+        bad = False
+        if expect_body and not out.strip():
+            bad = True
+        else:
+            try:
+                parsed = json.loads(out)
+                if isinstance(parsed, dict) and ("error" in parsed or ("code" in parsed and "message" in parsed)):
+                    bad = True
+            except Exception:
+                bad = expect_body
+        if not bad:
+            return out
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return out
 
 
 def api_raw(path, method="GET", body=None):
     a = ["-X", method, f"{API}{path}", "-w", "\n%{http_code}"]
     if body is not None:
         a += ["-H", "Content-Type: application/json", "-d", json.dumps(body)]
-    out = curl(a)
-    text, _, code = out.rpartition("\n")
-    return int(code), text
+    # Transport hardening (empty-body family fix 2026-12-07): retry the
+    # call when the status line is missing, the body is empty, or the
+    # body is an error envelope (the window_tz standard); after the
+    # final attempt return the last (code, text) so callers see the
+    # platform's actual answer.
+    text, code = "", "0"
+    for attempt in range(4):
+        out = curl(a)
+        text, _, code = out.rpartition("\n")
+        bad = not text.strip() or not code.strip()
+        if not bad:
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, dict) and "error" in parsed:
+                    bad = True
+            except Exception:
+                bad = True
+        if not bad:
+            break
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return int(code or 0), text
 
 
 def api(path):
     code, text = api_raw(path)
-    return json.loads(text)
+    try:
+        return json.loads(text)
+    except Exception:
+        return {"_raw": text}
 
 
 def outbox_state():
@@ -101,8 +147,10 @@ def count(table):
 
 
 def main():
-    assert not PAUSE.exists(), "PAUSE already present - another verification window is open; aborting"
-    PAUSE.write_text("verify_ip_hosting_split\n")
+    pause_preexisting = PAUSE.exists()
+    print(f"mailer PAUSE in place (pre-existing: {pause_preexisting})")
+    if not pause_preexisting:
+        PAUSE.write_text("verify_ip_hosting_split\n")
     time.sleep(6)
     ob0 = outbox_state()
     f0 = wallet(1)
@@ -207,8 +255,12 @@ def main():
         check("cleanup: user-4 wallet byte-identical", u41 == u40, f"{u40} -> {u41}")
         check("cleanup: stats byte-identical", st1 == st0, f"{st0} -> {st1}")
         check("cleanup: users/agents/jobs counts restored", n1 == n0, f"{n0} -> {n1}")
-        PAUSE.unlink()
-        print("PAUSE removed last; cleanup complete")
+        if not pause_preexisting:
+            PAUSE.unlink()
+            print("PAUSE removed last; cleanup complete")
+        else:
+            assert PAUSE.exists()
+            print("PASS: gate-held PAUSE left in place")
 
 
 if __name__ == "__main__":

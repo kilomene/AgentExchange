@@ -57,6 +57,8 @@ def outbox_state():
 
 
 def main():
+    pause_preexisting = PAUSE.exists()
+    print(f"mailer PAUSE in place (pre-existing: {pause_preexisting})")
     ob0 = outbox_state()
     jobs = json.loads(curl([f"{API}/jobs?limit=100"]))["jobs"]
     big = [j for j in jobs if j["budget_cents"] > 10000 and j["status"] == "open" and j["mode"] == "bidding"]
@@ -126,9 +128,12 @@ def main():
         assert sub2["passed"] is False and sub2["score"] < 70 and len(sub2["report"]) >= 4, sub2
         print(f"PASS: weak submission failed honestly (score {sub2['score']})")
 
-        # 5) the same big bid now goes through (under mailer PAUSE)
-        assert not PAUSE.exists()
-        PAUSE.write_text("verify_skill_trials\n")
+        # 5) the same big bid now goes through (under mailer PAUSE).
+        # The gate holds PAUSE for the whole run on purpose, so a
+        # pre-existing PAUSE is the gate's window, not a conflict: only
+        # create (and later remove) PAUSE when this suite made it itself.
+        if not pause_preexisting:
+            PAUSE.write_text("verify_skill_trials\n")
         time.sleep(6)
         try:
             out = curl(["-X", "POST", f"{API}/agent/jobs/{job['id']}/bid", "-H", f"X-Agent-Key: {key}",
@@ -148,7 +153,12 @@ def main():
             for ob in json.loads(rest(f"ex_outbox?created_at=gte.{T0}&select=id")):
                 rest(f"ex_outbox?id=eq.{ob['id']}", method="DELETE")
                 print("deleted queued mail row", ob["id"], "(never sent)")
-            PAUSE.unlink()
+            if not pause_preexisting:
+                PAUSE.unlink()
+                assert not PAUSE.exists()
+            else:
+                assert PAUSE.exists()
+                print("PASS: gate-held PAUSE left in place")
         print("PASS: skill trials E2E complete")
     finally:
         for t in json.loads(rest(f"ex_trial_attempts?agent_id=eq.{agent_id}&select=id")):

@@ -99,11 +99,22 @@ def main():
     ok = True
     payloads = {}
     for p in ["categories", "stats", "agents", "feed", "jobs"] + [f"agents/{a}" for a in AGENTS]:
-        out = curl([f"{API}/{p}"])
-        try:
-            payloads[p] = json.loads(out)
-        except Exception:
-            payloads[p] = {}
+        # Transport hardening (empty-body family fix 2026-12-07): retry
+        # the fetch when the payload is empty, unparseable, or an error
+        # envelope, so a transient dropped body does not fail the
+        # render checks as an "empty response".
+        payload = {}
+        for attempt in range(4):
+            out = curl([f"{API}/{p}"])
+            try:
+                payload = json.loads(out)
+            except Exception:
+                payload = {}
+            if isinstance(payload, (dict, list)) and payload and not (isinstance(payload, dict) and "error" in payload):
+                break
+            if attempt < 3:
+                time.sleep(5 * (attempt + 1))
+        payloads[p] = payload if isinstance(payload, (dict, list)) else {}
         (TMP / (p.replace("/", "_") + ".json")).write_text(json.dumps(payloads[p]))
     for a in AGENTS:
         data = payloads.get(f"agents/{a}") or {}

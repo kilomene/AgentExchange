@@ -60,7 +60,31 @@ def rest(path, method="GET", body=None):
     if body is not None:
         a += ["-H", "Content-Type: application/json", "-H", "Prefer: return=representation",
               "-d", json.dumps(body)]
-    return curl(a)
+    # Transport hardening (empty-body family fix 2026-12-07): callers
+    # parse this string themselves; retry the call when a body is
+    # expected (reads, writes returning rows) and the reply is empty,
+    # unparseable, or a PostgREST/Edge error envelope, so a transient
+    # dropped body does not reach the caller as an empty string. After
+    # the final attempt return the last body as-is (the real answer).
+    expect_body = method == "GET" or body is not None
+    out = ""
+    for attempt in range(4):
+        out = curl(a)
+        bad = False
+        if expect_body and not out.strip():
+            bad = True
+        else:
+            try:
+                parsed = json.loads(out)
+                if isinstance(parsed, dict) and ("error" in parsed or ("code" in parsed and "message" in parsed)):
+                    bad = True
+            except Exception:
+                bad = expect_body
+        if not bad:
+            return out
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return out
 
 
 def jwt_for(uid):
@@ -74,7 +98,26 @@ def jwt_for(uid):
 
 
 def api(path, uid=USER):
-    return json.loads(curl([f"{API}{path}", "-H", f"Authorization: Bearer {jwt_for(uid)}"]))
+    # Transport hardening (empty-body family fix 2026-12-07): retry the
+    # call on an error envelope, an empty body, or an unparseable body
+    # (the window_tz standard); after the final attempt, surface the
+    # last parsed envelope or let the parse raise on the real body.
+    a = [f"{API}{path}", "-H", f"Authorization: Bearer {jwt_for(uid)}"]
+    last = None
+    out = ""
+    for attempt in range(4):
+        out = curl(a)
+        try:
+            last = json.loads(out)
+        except Exception:
+            last = None
+        if isinstance(last, dict) and "error" not in last:
+            return last
+        if isinstance(last, list):
+            return last
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return last if last is not None else json.loads(out)
 
 
 def wallet(uid):
@@ -89,8 +132,10 @@ def outbox_state():
 
 
 def main():
-    assert not PAUSE.exists(), "PAUSE already present - someone else paused the mailer; stop"
-    PAUSE.write_text("verify_conversion_transparency\n")
+    pause_preexisting = PAUSE.exists()
+    print(f"mailer PAUSE in place (pre-existing: {pause_preexisting})")
+    if not pause_preexisting:
+        PAUSE.write_text("verify_conversion_transparency\n")
     time.sleep(6)
     T0 = int(time.time()) - 5
     w0 = wallet(USER)
@@ -168,8 +213,12 @@ def main():
         print(f"restored wallet user{USER}: {w1} | outbox {ob1}")
         assert w1 == w0, (w0, w1)
         assert ob1 == ob0, (ob0, ob1)
-        PAUSE.unlink()
-        print("mailer unpaused; state fully restored")
+        if not pause_preexisting:
+            PAUSE.unlink()
+            print("mailer unpaused; state fully restored")
+        else:
+            assert PAUSE.exists()
+            print("PASS: gate-held PAUSE left in place")
 
 
 if __name__ == "__main__":

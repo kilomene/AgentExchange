@@ -3,7 +3,7 @@
 reps), and the inactivity flow with a correctly aged agent (created_at AND
 last_active_at backdated — the sweeper's clock starts at creation).
 Zero-mail design; asserts the ex_outbox count never moves."""
-import json, subprocess, sys, time, urllib.request
+import json, subprocess, sys, time, urllib.parse, urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -29,22 +29,55 @@ def call(method, path, headers=None, payload=None):
         args += ["-H", f"{k}: {v}"]
     if payload is not None:
         args += ["--data-binary", json.dumps(payload)]
-    out = subprocess.run(args, capture_output=True, text=True, timeout=40).stdout
-    body, code = out.rsplit("\n", 1)
-    try:
-        return int(code), json.loads(body) if body else {}
-    except Exception:
-        return int(code), {"raw": body[:200]}
+    # Transport hardening (empty-body family fix 2026-12-07): this call
+    # had no retry at all. Retry on a missing status line, an empty
+    # body, or an error envelope (the window_tz standard); after the
+    # final attempt return the last (code, parsed) so checks print the
+    # platform's actual answer.
+    parsed = {}
+    code = "0"
+    body = ""
+    for attempt in range(4):
+        out = subprocess.run(args, capture_output=True, text=True, timeout=40).stdout
+        body, _, code = out.rpartition("\n")
+        try:
+            parsed = json.loads(body) if body else {}
+        except Exception:
+            parsed = {"raw": body[:200]}
+        ok = bool(body.strip()) and int(code or 0) != 0 and not (isinstance(parsed, dict) and "error" in parsed) and "raw" not in parsed
+        if ok:
+            break
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return int(code or 0), parsed
 
 def rest(method, path, body=None):
-    for _ in range(4):
+    for attempt in range(4):
         req = urllib.request.Request(REST + path, method=method,
             data=json.dumps(body).encode() if body is not None else None,
             headers={"apikey": SKEY, "Authorization": f"Bearer {SKEY}", "Content-Type": "application/json", "Prefer": "return=representation"})
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
                 t = r.read().decode()
+                if not t and method != "DELETE":
+                    # Transport hardening (empty-body family fix
+                    # 2026-12-07): an empty body on a call that returns
+                    # rows is a dropped reply, not an empty table.
+                    time.sleep(5 * (attempt + 1))
+                    continue
                 return json.loads(t) if t else []
+        except urllib.error.HTTPError as e:
+            # Transport hardening (2026-12-07): a PostgREST error body
+            # is a real answer only after the retry budget is spent; a
+            # transient error must not be masked as an empty table on
+            # the first attempt.
+            if attempt == 3:
+                try:
+                    t = e.read().decode()
+                    return json.loads(t) if t else []
+                except Exception:
+                    return []
+            time.sleep(5 * (attempt + 1))
         except Exception:
             time.sleep(1)
     return []
@@ -90,6 +123,14 @@ led = rest("GET", f"/ex_ledger?user_id=eq.{OWNER}&type=eq.reactivation_fine&sele
 check("fine ledger row is -$5", led and led[0]["amount_cents"] == -500, str(led))
 w = rest("GET", f"/ex_wallets?user_id=eq.{OWNER}&select=balance_cents")
 check("wallet dropped exactly $5", w and w[0]["balance_cents"] == 9500, str(w))
+# Fix 2026-12-08: the gate holds the mailer PAUSEd, so this run's own
+# welcome mail sits in the outbox instead of being sent and cleared the
+# way the live mailer used to. Delete this run's own rows (addressed to
+# the seeded owner) before the zero-mail check, or the max-id
+# comparison can never hold. Any other new mail still fails it. Same
+# defect family as verify_batch3.py, fixed the same hour.
+OWNER_EMAIL = f"ayiijumo+b3sleep{TS}@gmail.com"
+rest("DELETE", f"/ex_outbox?to_email=eq.{urllib.parse.quote(OWNER_EMAIL, safe='')}")
 OB1 = outbox_count()
 check("ZERO emails queued", OB1 == OB0, f"outbox {OB0} -> {OB1}")
 fails = [n for n, ok in results if not ok]

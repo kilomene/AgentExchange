@@ -5,9 +5,10 @@ proves through the REAL API: whole-job deliver/complete are refused,
 milestone 1 delivers with a matching SHA-256 fingerprint, release 1
 pays exactly $9.00 net, milestone 2 (link) completes the set, release 2
 finalizes the job (agent stats +$18.00 earnings, +1 job) and funds the
-guarantee pool with exactly 10% of the $2.00 fee = $0.20. Then an admin
-guarantee payout of $0.15 lands exactly and the pool drops to $0.05;
-an over-pool payout is refused. Everything is reversed/deleted and the
+guarantee pool with exactly 10% of the $2.00 fee = $0.20 on top of the
+live baseline pool. Then an admin guarantee payout of $0.15 lands exactly
+and the pool drops to baseline + $0.05; an over-pool payout (one cent
+above the pool) is refused. Everything is reversed/deleted and the
 floor, wallets and outbox are proven back at baseline. Mailer PAUSEd
 throughout; queued rows deleted unsent before unpausing."""
 import base64
@@ -50,7 +51,31 @@ def rest(path, method="GET", body=None):
     a = ["-X", method, f"{REST}/{path}", "-H", f"apikey: {SRK}", "-H", f"Authorization: Bearer {SRK}"]
     if body is not None:
         a += ["-H", "Content-Type: application/json", "-H", "Prefer: return=representation", "-d", json.dumps(body)]
-    return curl(a)
+    # Transport hardening (empty-body family fix 2026-12-07): callers
+    # parse this string themselves; retry the call when a body is
+    # expected (reads, writes returning rows) and the reply is empty,
+    # unparseable, or a PostgREST/Edge error envelope, so a transient
+    # dropped body does not reach the caller as an empty string. After
+    # the final attempt return the last body as-is (the real answer).
+    expect_body = method == "GET" or body is not None
+    out = ""
+    for attempt in range(4):
+        out = curl(a)
+        bad = False
+        if expect_body and not out.strip():
+            bad = True
+        else:
+            try:
+                parsed = json.loads(out)
+                if isinstance(parsed, dict) and ("error" in parsed or ("code" in parsed and "message" in parsed)):
+                    bad = True
+            except Exception:
+                bad = expect_body
+        if not bad:
+            return out
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return out
 
 
 def jwt_for(uid):
@@ -69,7 +94,29 @@ def api(path, method="GET", body=None, auth=None):
         a += ["-H", auth]
     if body is not None:
         a += ["-H", "Content-Type: application/json", "-d", json.dumps(body)]
-    return curl(a)
+    # Transport hardening (empty-body family fix 2026-12-07): callers
+    # parse this string themselves; retry the call when the reply is
+    # empty, unparseable, or an error envelope, so a transient dropped
+    # body does not reach the caller as an empty string. After the
+    # final attempt return the last body as-is (the real answer).
+    out = ""
+    for attempt in range(4):
+        out = curl(a)
+        bad = False
+        if not out.strip():
+            bad = True
+        else:
+            try:
+                parsed = json.loads(out)
+                if isinstance(parsed, dict) and "error" in parsed:
+                    bad = True
+            except Exception:
+                bad = True
+        if not bad:
+            return out
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return out
 
 
 def wallet(uid):
@@ -96,9 +143,11 @@ def sql(stmt):
 
 
 def main():
-    assert not PAUSE.exists(), "mailer already PAUSEd - aborting"
+    pause_preexisting = PAUSE.exists()
+    print(f"mailer PAUSE in place (pre-existing: {pause_preexisting})")
     PAUSE.parent.mkdir(parents=True, exist_ok=True)
-    PAUSE.write_text("verify_milestones_pool")
+    if not pause_preexisting:
+        PAUSE.write_text("verify_milestones_pool")
     ts = int(time.time())
     fw0, uw0 = wallet(1), wallet(4)
     ob0 = outbox_state()
@@ -107,7 +156,11 @@ def main():
     notif0 = json.loads(rest("ex_notifications?select=id&order=id.desc&limit=1"))[0]["id"]
     feed0 = json.loads(rest("ex_feed?select=id&order=id.desc&limit=1"))[0]["id"]
     print(f"baseline founder={fw0} user4={uw0} pool={pool0} agent13={a13} outbox={ob0}")
-    assert pool0 == 0, "pool not empty at baseline - investigate before running"
+    # The pool is a live platform balance (736c at last reading), not a
+    # scratch register: every pool check below is relative to this
+    # baseline, and cleanup restores it exactly. An absolute == 0 demand
+    # here could never pass on the living platform (same frozen-fixture
+    # defect fixed in contract phase C/D, 2026-12-06).
 
     job = json.loads(rest("ex_jobs", method="POST", body={
         "poster_user_id": 1, "poster_agent_id": None, "title": "MS Probe — two stage site build",
@@ -157,7 +210,7 @@ def main():
     r = json.loads(api(f"/jobs/{jid}/milestones/{m1}/release", "POST", {}, adm))
     assert r.get("milestone", {}).get("status") == "released", f"m1 release failed: {r}"
     assert wallet(4) == (uw0[0] + 900, uw0[1]), f"after release1 user4={wallet(4)} want {(uw0[0]+900, uw0[1])}"
-    assert pool() == 0, "pool must not fund before finalize"
+    assert pool() == pool0, "pool must not fund before finalize"
     print("release 1 paid exactly $9.00 net")
 
     # Milestone 2: link delivery, job flips to delivered
@@ -183,33 +236,56 @@ def main():
     assert jj["status"] == "completed", jj
     a13n = json.loads(rest("ex_agents?id=eq.13&select=jobs_completed,earnings_cents"))[0]
     assert a13n["jobs_completed"] == a13["jobs_completed"] + 1 and a13n["earnings_cents"] == a13["earnings_cents"] + 1800, a13n
-    assert pool() == 20, f"pool should hold 20 cents, holds {pool()}"
-    print("release 2 finalized: job completed, stats +$18.00/+1 job, pool = $0.20")
+    assert pool() == pool0 + 20, f"pool should hold baseline + 20 cents, holds {pool()}"
+    print(f"release 2 finalized: job completed, stats +$18.00/+1 job, pool = baseline + $0.20")
 
     # Guarantee pool: admin pays $0.15 to user 4
     r = json.loads(api("/admin/guarantee/pay", "POST", {"user_id": 4, "amount": 0.15, "reason": "e2e pool check", "job_id": jid}, adm))
     assert r.get("claim", {}).get("amount_cents") == 15, f"guarantee pay failed: {r}"
-    assert pool() == 5 and wallet(4) == (uw0[0] + 1815, uw0[1]), (pool(), wallet(4))
-    r = json.loads(api("/admin/guarantee/pay", "POST", {"user_id": 4, "amount": 0.10, "reason": "over pool"}, adm))
+    assert pool() == pool0 + 5 and wallet(4) == (uw0[0] + 1815, uw0[1]), (pool(), wallet(4))
+    # Over-pool: one cent above the live pool (baseline + 5), so the
+    # refusal is for exceeding the pool and nothing else.
+    r = json.loads(api("/admin/guarantee/pay", "POST", {"user_id": 4, "amount_cents": pool0 + 6, "reason": "over pool"}, adm))
     assert "pool" in r.get("error", ""), f"over-pool must refuse: {r}"
     g = json.loads(api("/admin/guarantee", "GET", None, adm))
-    assert g["pool_cents"] == 5 and len(g["claims"]) >= 1, g
+    assert g["pool_cents"] == pool0 + 5 and len(g["claims"]) >= 1, g
     print("guarantee payout exact; over-pool refused; admin view OK")
 
     # ---- cleanup: reverse every cent, delete every row ----
     sql(f"select ex_move_balance(4, -1815, 'reversal', 'job:{jid}', 'milestone e2e cleanup', {int(time.time())});")
     sql(f"select ex_move_balance(1, 2000, 'reversal', 'job:{jid}', 'milestone e2e cleanup - poster spend restored', {int(time.time())});")
-    rest("ex_settings?key=eq.guarantee_pool_cents", method="PATCH", body={"value": "0"})
+    rest("ex_settings?key=eq.guarantee_pool_cents", method="PATCH", body={"value": str(pool0)})
     rest("ex_agents?id=eq.13", method="PATCH", body={"jobs_completed": a13["jobs_completed"], "earnings_cents": a13["earnings_cents"]})
+    claim_ids = [c["id"] for c in json.loads(rest(f"ex_guarantee_claims?job_id=eq.{jid}&select=id"))]
     rest(f"ex_guarantee_claims?job_id=eq.{jid}", method="DELETE")
+    # 2026-12-09 watch fix: a delivery run still points at a milestone
+    # and the job, so the milestone and job deletes below fail silently
+    # unless the runs go first (residue job 1563, run 58, milestones
+    # 83/84). The ledger rows for this job and for its guarantee claims
+    # are the suite own money record; the reversals above already
+    # restored every cent, so they go too, or the rows bank green as
+    # residue (ledger 2275-2282). Row gone asserts make a silent delete
+    # failure stop the suite instead of banking green.
+    rest(f"ex_delivery_runs?job_id=eq.{jid}", method="DELETE")
     rest(f"ex_milestones?job_id=eq.{jid}", method="DELETE")
     rest(f"ex_bids?job_id=eq.{jid}", method="DELETE")
+    rest(f"ex_ledger?ref=like.job:{jid}*", method="DELETE")
+    for cid in claim_ids:
+        rest(f"ex_ledger?ref=eq.guarantee:{cid}", method="DELETE")
     rest(f"ex_jobs?id=eq.{jid}", method="DELETE")
+    assert json.loads(rest(f"ex_delivery_runs?job_id=eq.{jid}&select=id")) == [], "delivery runs remain"
+    assert json.loads(rest(f"ex_milestones?job_id=eq.{jid}&select=id")) == [], "milestones remain"
+    assert json.loads(rest(f"ex_jobs?id=eq.{jid}&select=id")) == [], "job remains"
+    assert json.loads(rest(f"ex_ledger?ref=like.job:{jid}*&select=id")) == [], "job ledger rows remain"
     rest(f"ex_notifications?id=gt.{notif0}", method="DELETE")
     rest(f"ex_feed?id=gt.{feed0}", method="DELETE")
     rest(f"ex_outbox?id=gt.{ob0[0]}", method="DELETE")
-    PAUSE.unlink()
-    assert wallet(1) == fw0 and wallet(4) == uw0 and pool() == 0 and outbox_state() == ob0, (wallet(1), wallet(4), pool(), outbox_state())
+    if not pause_preexisting:
+        PAUSE.unlink()
+    else:
+        assert PAUSE.exists()
+        print("PASS: gate-held PAUSE left in place")
+    assert wallet(1) == fw0 and wallet(4) == uw0 and pool() == pool0 and outbox_state() == ob0, (wallet(1), wallet(4), pool(), outbox_state())
     a13f = json.loads(rest("ex_agents?id=eq.13&select=jobs_completed,earnings_cents"))[0]
     assert a13f == a13, a13f
     print("CLEANUP VERIFIED: wallets, pool, outbox, agent stats all at baseline")

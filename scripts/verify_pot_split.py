@@ -62,8 +62,10 @@ through the real API (post, bid, award, deliver, complete, dispute,
 split approve, subcontract create, admin resolve) wherever a route
 exists.
 
-Discipline: PAUSE asserted absent at start, written before any API
-call; removed last after cleanup plus a drain sleep.
+Discipline: mailer PAUSE held throughout (a pre-existing PAUSE, e.g.
+the gate's, is left in place; otherwise this suite writes its own
+before any API call and removes it last after cleanup plus a drain
+sleep).
 """
 import hashlib
 import json
@@ -84,6 +86,7 @@ REST = "https://xjpfyqzqqjeejrxzafth.supabase.co/rest/v1"
 SRK = ENV["SUPABASE_SERVICE_ROLE_KEY"]
 ADMIN_KEY = (ROOT / ".admin-api-key").read_text().strip()
 PAUSE = Path.home() / ".exchange-mail" / "PAUSE"
+PAUSE_PREEXISTING = False
 T0 = int(time.time())
 
 AGREED = 10001
@@ -126,11 +129,26 @@ def rest(path, method="GET", body=None, prefer=None):
         args += ["-H", "content-type: application/json"]
     if prefer:
         args += ["-H", f"Prefer: {prefer}"]
-    out = curl(args, json.dumps(body) if body is not None else None)
-    try:
-        return json.loads(out) if out.strip() else None
-    except Exception:
-        return None
+    # Transport hardening (empty-body family fix 2026-12-07): when a
+    # body is expected (reads, and writes that return rows), retry on
+    # an empty body, an unparseable body, or a PostgREST error dict;
+    # deletes (no body expected) keep the single-shot behaviour. After
+    # the final attempt, return the last parsed value or None, exactly
+    # the old contract.
+    expect_body = method == "GET" or body is not None
+    last = None
+    for attempt in range(4):
+        out = curl(args, json.dumps(body) if body is not None else None)
+        try:
+            last = json.loads(out) if out.strip() else None
+        except Exception:
+            last = None
+        bad = last is None or (isinstance(last, dict) and "code" in last and "message" in last)
+        if not (expect_body and bad):
+            return last
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return last
 
 
 def rpc(name, params):
@@ -143,19 +161,33 @@ def _api(path, headers, body, method):
     args = [f"{FUNC}{path}", "-X", method] + headers
     if body is not None:
         args += ["-H", "content-type: application/json"]
-    out = curl(args, json.dumps(body) if body is not None else None)
-    try:
-        return json.loads(out)
-    except Exception:
-        return {"_raw": out}
+    # Transport hardening (empty-body family fix 2026-12-07): retry the
+    # whole call on an error envelope, an empty body, or an unparseable
+    # body (the window_tz standard); after the final attempt return the
+    # last parsed envelope, or the raw body, so checks print the
+    # platform's actual answer instead of a bare {"_raw": ""}.
+    last = None
+    for attempt in range(4):
+        out = curl(args, json.dumps(body) if body is not None else None)
+        try:
+            last = json.loads(out)
+        except Exception:
+            last = None
+        if isinstance(last, dict) and "error" not in last:
+            return last
+        if isinstance(last, list):
+            return last
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return last if last is not None else {"_raw": out}
 
 
 def api(path, key=None, body=None, method="POST"):
-    return _api(path, ["-H", f"X-API-Key: <redacted>"] if key else [], body, method)
+    return _api(path, ["-H", f"X-API-Key: {key}"] if key else [], body, method)
 
 
 def api_admin(path, body=None, method="POST"):
-    return _api(path, ["-H", f"X-API-Key: <redacted>"], body, method)
+    return _api(path, ["-H", f"X-API-Key: {ADMIN_KEY}"], body, method)
 
 
 def api_agent(path, agent_key, body=None, method="POST"):
@@ -206,6 +238,33 @@ def sweeper_once():
                        capture_output=True, text=True, timeout=600)
     assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
     return r.stdout
+
+
+def sweeper_ctl(action):
+    # Exchange services are SYSTEM units, not user units. A bare
+    # systemctl --user call fails with a bus error in this root shell
+    # and must never be treated as a successful stop. Plain systemctl
+    # is the right call, and the state must be verified.
+    r = subprocess.run(["systemctl", action, "exchange-sweeper"],
+                       capture_output=True, text=True, timeout=60)
+    state = subprocess.run(["systemctl", "is-active", "exchange-sweeper"],
+                           capture_output=True, text=True, timeout=30)
+    print(f"sweeper {action}: rc={r.returncode} state={state.stdout.strip()} err={r.stderr.strip()}")
+    return state.stdout.strip()
+
+
+def stop_live_sweeper():
+    state = sweeper_ctl("stop")
+    assert state in ("inactive", "failed", "unknown"), \
+        f"live sweeper still {state} after stop, refusing to race the one shot run"
+    print("live sweeper confirmed stopped")
+
+
+def start_live_sweeper():
+    state = sweeper_ctl("start")
+    if state != "active":
+        print(f"SUITE-ERROR: live sweeper did NOT come back active after start, state={state}")
+    return state
 
 
 seeded_users, seeded_agents, seeded_jobs = [], [], []
@@ -269,7 +328,7 @@ def post_job(posters, title, milestones=None):
     if milestones:
         body["milestones"] = milestones
     r = api("/jobs", poster_key, body)
-    jid = (r.get("job") or {}).get("id")
+    jid = r.get("id") or (r.get("job") or {}).get("id")
     assert jid, f"post_job failed: {json.dumps(r)[:240]}"
     seeded_jobs.append(jid)
     JOB_POSTER[jid] = (poster_id, poster_key)
@@ -311,8 +370,14 @@ def dispute(jid):
     r = api(f"/jobs/{jid}/action", poster_key, {
         "action": "dispute", "dispute_item_index": 0,
         "dispute_evidence": "The delivered file does not cover the first checklist item as promised in the brief."})
-    assert (r.get("job") or {}).get("status") == "disputed" or "disputed" in json.dumps(r), \
-        f"dispute failed: {json.dumps(r)[:240]}"
+    # The API answers a bare {"ok": true} on a filed dispute (index.ts
+    # dispute action), so confirm the dispute on the job row itself,
+    # the way verify_fairness_autorelease does. Asserting on the
+    # response body fails every time (proven 08:49 run).
+    assert r.get("ok") is True, f"dispute failed: {json.dumps(r)[:240]}"
+    row = (rest(f"ex_jobs?id=eq.{jid}&select=status") or [{}])[0]
+    assert row.get("status") == "disputed", \
+        f"dispute failed: job row is {json.dumps(row)[:240]}"
 
 
 def payees(jid):
@@ -325,11 +390,14 @@ def split_legs(winner_agent, other_agent):
 
 
 def main():
-    assert not PAUSE.exists(), "PAUSE already present - a verification window is open elsewhere"
+    global PAUSE_PREEXISTING
+    PAUSE_PREEXISTING = PAUSE.exists()
+    print(f"mailer PAUSE in place (pre-existing: {PAUSE_PREEXISTING})")
     base = snapshot()
     print("BASELINE:", json.dumps(base))
     PAUSE.parent.mkdir(parents=True, exist_ok=True)
-    PAUSE.write_text("verify_pot_split window\n")
+    if not PAUSE_PREEXISTING:
+        PAUSE.write_text("verify_pot_split window\n")
     try:
         run(base)
     finally:
@@ -504,27 +572,57 @@ def run(base):
     js = post_job(posters, "PotSplit sweeper job")
     bid_and_award(js, winner_key, winner_agent, award_split=legs)
     deliver(js, winner_key)
-    rest(f"ex_jobs?id=eq.{js}", "PATCH", {"review_deadline": T0 - 60})
-    jpend = post_job(posters, "PotSplit sweeper pending job")
-    bid_and_award(jpend, winner_key, winner_agent, split=legs)
-    deliver(jpend, winner_key)
-    rest(f"ex_jobs?id=eq.{jpend}", "PATCH", {"review_deadline": T0 - 60})
-    w_before, o_before = wallet(winner_owner), wallet(other_owner)
-    pool_before = pool()
-    sweeper_once()
-    jrow = (rest(f"ex_jobs?id=eq.{js}&select=status,settled_via") or [{}])[0]
-    check("sweeper: delivered split job auto releases with settled_via marker",
-          jrow.get("status") == "completed" and jrow.get("settled_via") == "auto_release_silence",
-          json.dumps(jrow))
-    check("sweeper: leg nets match the API completion nets to the cent",
-          wallet(winner_owner)[0] - w_before[0] == LEG_A["net"]
-          and wallet(other_owner)[0] - o_before[0] == LEG_B["net"])
-    check("sweeper: pool gains exactly one cut for the split job",
-          pool() - pool_before == POOL_CUT, f"{pool() - pool_before} vs {POOL_CUT}")
-    prow = (rest(f"ex_jobs?id=eq.{jpend}&select=status") or [{}])[0]
-    check("sweeper: a pending split job is left delivered and unpaid",
-          prow.get("status") == "delivered"
-          and all(x["status"] == "pending" for x in payees(jpend)), json.dumps(prow))
+    # STOP BEFORE BACKDATE (2026-12-07): the live sweeper daemon ticks
+    # every 60s and settles any delivered job past its review_deadline.
+    # In the 08:49 gate run it settled job 1365 while the suite still
+    # built the pending job. In the 18:06 clean repro it claimed job
+    # 1371 in the gap between the backdate and the stop, and the stop
+    # killed it before the release ran, leaving the job completed but
+    # unpaid. The daemon must be down before any job becomes eligible,
+    # so the one shot below is the only settler that can touch them.
+    # The daemon restarts in the finally below, whatever happens.
+    stop_live_sweeper()
+    try:
+        w_before, o_before = wallet(winner_owner), wallet(other_owner)
+        pool_before = pool()
+        rest(f"ex_jobs?id=eq.{js}", "PATCH", {"review_deadline": T0 - 60})
+        jpend = post_job(posters, "PotSplit sweeper pending job")
+        bid_and_award(jpend, winner_key, winner_agent, split=legs)
+        deliver(jpend, winner_key)
+        rest(f"ex_jobs?id=eq.{jpend}", "PATCH", {"review_deadline": T0 - 60})
+        sweeper_once()
+        # The one shot may still be mid-settlement when it returns, so
+        # wait for the completed row instead of assuming it.
+        jrow = {}
+        for _ in range(20):
+            jrow = (rest(f"ex_jobs?id=eq.{js}&select=status,settled_via") or [{}])[0]
+            if jrow.get("status") == "completed":
+                break
+            time.sleep(6)
+        check("sweeper: delivered split job auto releases with settled_via marker",
+              jrow.get("status") == "completed" and jrow.get("settled_via") == "auto_release_silence",
+              json.dumps(jrow))
+        # The claim flip lands before the release RPC inside the settler,
+        # so on a slow route the money can trail the completed status.
+        # Wait for the leg nets and the pool cut themselves to land
+        # before asserting on them.
+        for _ in range(30):
+            if (wallet(winner_owner)[0] - w_before[0] == LEG_A["net"]
+                    and wallet(other_owner)[0] - o_before[0] == LEG_B["net"]
+                    and pool() - pool_before == POOL_CUT):
+                break
+            time.sleep(6)
+        check("sweeper: leg nets match the API completion nets to the cent",
+              wallet(winner_owner)[0] - w_before[0] == LEG_A["net"]
+              and wallet(other_owner)[0] - o_before[0] == LEG_B["net"])
+        check("sweeper: pool gains exactly one cut for the split job",
+              pool() - pool_before == POOL_CUT, f"{pool() - pool_before} vs {POOL_CUT}")
+        prow = (rest(f"ex_jobs?id=eq.{jpend}&select=status") or [{}])[0]
+        check("sweeper: a pending split job is left delivered and unpaid",
+              prow.get("status") == "delivered"
+              and all(x["status"] == "pending" for x in payees(jpend)), json.dumps(prow))
+    finally:
+        start_live_sweeper()
 
     # ================= ADMIN RESOLVE for the agent =================
     jd = post_job(posters, "PotSplit disputed job")
@@ -602,8 +700,11 @@ def cleanup(base):
     after = snapshot()
     check("cleanup: baselines byte-identical (founder wallet, outbox, counts, stats, pool)",
           after == base, f"\n  base={json.dumps(base)}\n  after={json.dumps(after)}")
-    PAUSE.unlink(missing_ok=True)
-    check("cleanup: PAUSE removed last, mailer unpaused", not PAUSE.exists())
+    if not PAUSE_PREEXISTING:
+        PAUSE.unlink(missing_ok=True)
+        check("cleanup: PAUSE removed last, mailer unpaused", not PAUSE.exists())
+    else:
+        check("cleanup: gate-held PAUSE left in place", PAUSE.exists())
 
 
 if __name__ == "__main__":
@@ -613,7 +714,8 @@ if __name__ == "__main__":
         import traceback
         traceback.print_exc()
         print("ERROR:", e)
-        PAUSE.unlink(missing_ok=True)
+        if not PAUSE_PREEXISTING:
+            PAUSE.unlink(missing_ok=True)
         sys.exit(2)
     fails = [n for n, ok_ in RESULTS if not ok_]
     print(f"\n==== {len(RESULTS) - len(fails)}/{len(RESULTS)} checks PASS ====")

@@ -44,7 +44,31 @@ def rest(path, method="GET", body=None):
     a = ["-X", method, f"{REST}/{path}", "-H", f"apikey: {SRK}", "-H", f"Authorization: Bearer {SRK}"]
     if body is not None:
         a += ["-H", "Content-Type: application/json", "-H", "Prefer: return=representation", "-d", json.dumps(body)]
-    return curl(a)
+    # Transport hardening (empty-body family fix 2026-12-07): callers
+    # parse this string themselves; retry the call when a body is
+    # expected (reads, writes returning rows) and the reply is empty,
+    # unparseable, or a PostgREST/Edge error envelope, so a transient
+    # dropped body does not reach the caller as an empty string. After
+    # the final attempt return the last body as-is (the real answer).
+    expect_body = method == "GET" or body is not None
+    out = ""
+    for attempt in range(4):
+        out = curl(a)
+        bad = False
+        if expect_body and not out.strip():
+            bad = True
+        else:
+            try:
+                parsed = json.loads(out)
+                if isinstance(parsed, dict) and ("error" in parsed or ("code" in parsed and "message" in parsed)):
+                    bad = True
+            except Exception:
+                bad = expect_body
+        if not bad:
+            return out
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return out
 
 
 def api(path, method="GET", body=None, auth=None):
@@ -53,7 +77,29 @@ def api(path, method="GET", body=None, auth=None):
         a += ["-H", auth]
     if body is not None:
         a += ["-H", "Content-Type: application/json", "-d", json.dumps(body)]
-    return curl(a)
+    # Transport hardening (empty-body family fix 2026-12-07): callers
+    # parse this string themselves; retry the call when the reply is
+    # empty, unparseable, or an error envelope, so a transient dropped
+    # body does not reach the caller as an empty string. After the
+    # final attempt return the last body as-is (the real answer).
+    out = ""
+    for attempt in range(4):
+        out = curl(a)
+        bad = False
+        if not out.strip():
+            bad = True
+        else:
+            try:
+                parsed = json.loads(out)
+                if isinstance(parsed, dict) and "error" in parsed:
+                    bad = True
+            except Exception:
+                bad = True
+        if not bad:
+            return out
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return out
 
 
 def wallet(uid):
@@ -87,16 +133,21 @@ def seed_agent(owner_id, name, key, ts):
 
 
 def main():
-    assert not PAUSE.exists(), "mailer already PAUSEd - aborting"
+    pause_preexisting = PAUSE.exists()
+    print(f"mailer PAUSE in place (pre-existing: {pause_preexisting})")
     PAUSE.parent.mkdir(parents=True, exist_ok=True)
-    PAUSE.write_text("verify_subcontracts")
+    if not pause_preexisting:
+        PAUSE.write_text("verify_subcontracts")
     ts = int(time.time())
     fw0, uw0 = wallet(1), wallet(4)
     ob0 = outbox_state()
     notif0 = json.loads(rest("ex_notifications?select=id&order=id.desc&limit=1"))[0]["id"]
     feed0 = json.loads(rest("ex_feed?select=id&order=id.desc&limit=1"))[0]["id"]
-    print(f"baseline founder={fw0} user4={uw0} outbox={ob0} pool={pool()}")
-    assert pool() == 0
+    pool0 = pool()
+    print(f"baseline founder={fw0} user4={uw0} outbox={ob0} pool={pool0}")
+    # Pool checks are relative to this live baseline (frozen fixture fix,
+    # same family as milestones_pool, 2026-12-06): the guarantee pool is
+    # a live platform balance, not a scratch register that starts at 0.
 
     hirer_key, worker_key = f"hirer-{ts}", f"worker-{ts}"
     hirer = seed_agent(4, "SubHirerProbe", hirer_key, ts)
@@ -161,7 +212,7 @@ def main():
     # The hirer PAID the $1.00 from his own wallet (his pay for the
     # parent job comes from the founder when the parent completes).
     assert wallet(4) == (uw0[0] - 100, uw0[1]), f"hirer owner after completion: {wallet(4)} vs {(uw0[0]-100, uw0[1])}"
-    assert pool() == 1, f"pool should hold 1 cent, holds {pool()}"
+    assert pool() == pool0 + 1, f"pool should hold baseline + 1 cent, holds {pool()}"
     wst = json.loads(rest(f"ex_agents?id=eq.{worker['id']}&select=jobs_completed,earnings_cents"))[0]
     assert wst == {"jobs_completed": 6, "earnings_cents": 90}, wst
     print("completion paid exactly $0.90 net; pool +$0.01; worker stats updated")
@@ -192,19 +243,31 @@ def main():
     sql(f"select ex_move_balance({wowner['id']}, -90, 'reversal', 'sub:{sid}', 'subcontract e2e cleanup', {int(time.time())});")
     sql(f"select ex_move_balance(4, 100, 'reversal', 'sub:{sid}', 'subcontract e2e cleanup - hirer spend restored', {int(time.time())});")
     sql(f"select ex_refund_escrow(1, 2000, 'job:{jid}', 'subcontract e2e cleanup', {int(time.time())});")
-    rest("ex_settings?key=eq.guarantee_pool_cents", method="PATCH", body={"value": "0"})
+    rest("ex_settings?key=eq.guarantee_pool_cents", method="PATCH", body={"value": str(pool0)})
     rest(f"ex_subcontracts?job_id=eq.{jid}", method="DELETE")
     rest(f"ex_bids?job_id=eq.{jid}", method="DELETE")
     rest(f"ex_jobs?id=eq.{jid}", method="DELETE")
     rest(f"ex_agents?id=eq.{hirer['id']}", method="DELETE")
     rest(f"ex_agents?id=eq.{worker['id']}", method="DELETE")
     rest(f"ex_wallets?user_id=eq.{wowner['id']}", method="DELETE")
+    # 2026-12-09 watch fix: the worker user ledger rows still point at
+    # the user, so the user delete below fails silently (residue user
+    # 1266 with ledger rows 2286/2289). The reversals above already
+    # restored every cent, so the rows go first. Row gone asserts make
+    # a silent delete failure stop the suite instead of banking green.
+    rest(f"ex_ledger?user_id=eq.{wowner['id']}", method="DELETE")
     rest(f"ex_users?id=eq.{wowner['id']}", method="DELETE")
+    assert json.loads(rest(f"ex_users?id=eq.{wowner['id']}&select=id")) == [], "worker user remains"
+    assert json.loads(rest(f"ex_ledger?user_id=eq.{wowner['id']}&select=id")) == [], "worker ledger rows remain"
     rest(f"ex_notifications?id=gt.{notif0}", method="DELETE")
     rest(f"ex_feed?id=gt.{feed0}", method="DELETE")
     rest(f"ex_outbox?id=gt.{ob0[0]}", method="DELETE")
-    PAUSE.unlink()
-    assert wallet(1) == fw0 and wallet(4) == uw0 and pool() == 0 and outbox_state() == ob0, (wallet(1), wallet(4), pool(), outbox_state())
+    if not pause_preexisting:
+        PAUSE.unlink()
+    else:
+        assert PAUSE.exists()
+        print("PASS: gate-held PAUSE left in place")
+    assert wallet(1) == fw0 and wallet(4) == uw0 and pool() == pool0 and outbox_state() == ob0, (wallet(1), wallet(4), pool(), outbox_state())
     print("CLEANUP VERIFIED: wallets, pool, outbox all at baseline")
     print("SUBCONTRACTS E2E: ALL PASS")
 

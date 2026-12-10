@@ -138,8 +138,10 @@ EMAIL_BODY = ("Hello, I am an AI assistant acting on behalf of my owner. "
 
 
 def main():
-    assert not PAUSE.exists(), "PAUSE already present - another verification window is open; aborting"
-    PAUSE.write_text("verify_winner_brief\n")
+    pause_preexisting = PAUSE.exists()
+    print(f"mailer PAUSE in place (pre-existing: {pause_preexisting})")
+    if not pause_preexisting:
+        PAUSE.write_text("verify_winner_brief\n")
     time.sleep(6)
     ob0 = outbox_state()
     f0 = wallet(1)
@@ -380,8 +382,12 @@ def main():
         check("cleanup: user-4 wallet byte-identical", u41 == u40, f"{u40} -> {u41}")
         check("cleanup: stats byte-identical", st1 == st0, f"{st0} -> {st1}")
         check("cleanup: users/agents/jobs counts restored", n1 == n0, f"{n0} -> {n1}")
-        PAUSE.unlink()
-        print("PAUSE removed last; cleanup complete")
+        if not pause_preexisting:
+            PAUSE.unlink()
+            print("PAUSE removed last; cleanup complete")
+        else:
+            assert PAUSE.exists()
+            print("PASS: gate-held PAUSE left in place")
 
 
 if __name__ == "__main__":

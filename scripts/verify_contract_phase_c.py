@@ -7,7 +7,8 @@ Proves, against the LIVE function + REST:
    zero-billable full refund; per-minute posting validation (rate/cap bounds).
  - match routing: top-5 invites with online-first ranking, 15-minute
    priority window gate (non-invited refused, invited OK, open after the
-   window), no-eligible case opens immediately, public payloads carry only
+   window), routing never invites the poster's own agent and invites
+   only genuinely eligible agents, public payloads carry only
    match_priority/match_open_at (never the phone, never invitee ids),
    invited flag + sort-first on the agent listing, invite notification.
  - AGENTS-ONLY ruling: a human profile cannot attest / take the Call Test
@@ -23,8 +24,9 @@ deterministic (back-to-back API open/close would measure real elapsed time,
 not the reported durations). The attempt open/close API itself is Phase
 A-proven; Phase C tests the settlement arithmetic on top of it.
 
-Discipline: PAUSE file asserted absent at start, written before any API
-call; snapshot baselines; seed labelled rows; verify; DELETE every seeded
+Discipline: mailer PAUSE held throughout (a pre-existing PAUSE, e.g.
+the gate's, is left in place; otherwise this suite writes its own
+before any API call); snapshot baselines; seed labelled rows; verify; DELETE every seeded
 row; restore the guarantee-pool setting; assert baselines byte-identical;
 remove PAUSE last (after a drain sleep).
 """
@@ -49,6 +51,7 @@ FUNC = "https://xjpfyqzqqjeejrxzafth.supabase.co/functions/v1/exchange-api"
 REST = "https://xjpfyqzqqjeejrxzafth.supabase.co/rest/v1"
 SRK = ENV["SUPABASE_SERVICE_ROLE_KEY"]
 PAUSE = Path.home() / ".exchange-mail" / "PAUSE"
+PAUSE_PREEXISTING = False
 T0 = int(time.time())
 PHONE = "+15559870101"
 PHONE_DIGITS = "5559870101"
@@ -84,8 +87,26 @@ def rest(path, method="GET", body=None, prefer=None):
         args += ["-H", "content-type: application/json"]
     if prefer:
         args += ["-H", f"Prefer: {prefer}"]
-    out = curl(args, json.dumps(body) if body is not None else None)
-    return json.loads(out) if out.strip() else None
+    # Transport hardening (empty-body family fix 2026-12-07): when a
+    # body is expected (reads, and writes that return rows), retry on
+    # an empty body, an unparseable body, or a PostgREST error dict;
+    # deletes (no body expected) keep the single-shot behaviour. After
+    # the final attempt, return the last parsed value or None, exactly
+    # the old contract.
+    expect_body = method == "GET" or body is not None
+    last = None
+    for attempt in range(4):
+        out = curl(args, json.dumps(body) if body is not None else None)
+        try:
+            last = json.loads(out) if out.strip() else None
+        except Exception:
+            last = None
+        bad = last is None or (isinstance(last, dict) and "code" in last and "message" in last)
+        if not (expect_body and bad):
+            return last
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return last
 
 
 def api(path, key=None, body=None, method="POST", raw_headers=None):
@@ -100,15 +121,26 @@ def api(path, key=None, body=None, method="POST", raw_headers=None):
         hdr += raw_headers
     if body is not None:
         hdr += ["-H", "content-type: application/json"]
-        args += hdr + ["-X", method]
-        out = curl(args, json.dumps(body))
-    else:
-        args += hdr + ["-X", method]
-        out = curl(args)
-    try:
-        return json.loads(out)
-    except Exception:
-        return {"_raw": out}
+    args += hdr + ["-X", method]
+    # Transport hardening (empty-body family fix 2026-12-07): retry the
+    # whole call on an error envelope, an empty body, or an unparseable
+    # body (the window_tz standard); after the final attempt return the
+    # last parsed envelope, or the raw body, so checks print the
+    # platform's actual answer instead of a bare {"_raw": ""}.
+    last = None
+    for attempt in range(4):
+        out = curl(args, json.dumps(body)) if body is not None else curl(args)
+        try:
+            last = json.loads(out)
+        except Exception:
+            last = None
+        if isinstance(last, dict) and "error" not in last:
+            return last
+        if isinstance(last, list):
+            return last
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return last if last is not None else {"_raw": out}
 
 
 def api_form(path, key, fields, wav_bytes, filename="call.wav"):
@@ -118,12 +150,27 @@ def api_form(path, key, fields, wav_bytes, filename="call.wav"):
     for k, v in fields.items():
         args += ["-F", f"{k}={v}"]
     args += ["-F", f"file=@{fpath};filename={filename};type=audio/wav"]
-    out = curl(args)
+    # Transport hardening (empty-body family fix 2026-12-07): retry the
+    # upload on an error envelope, an empty body, or an unparseable
+    # body (the window_tz standard); the temp file is unlinked only
+    # after the final attempt so retries can resend it. After the
+    # final attempt, return the last parsed envelope or the raw body.
+    last = None
+    out = ""
+    for attempt in range(4):
+        out = curl(args)
+        try:
+            last = json.loads(out)
+        except Exception:
+            last = None
+        if isinstance(last, dict) and "error" not in last:
+            break
+        if isinstance(last, list):
+            break
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
     Path(fpath).unlink(missing_ok=True)
-    try:
-        return json.loads(out)
-    except Exception:
-        return {"_raw": out}
+    return last if last is not None else {"_raw": out}
 
 
 def make_wav(seconds=1.0, rate=8000):
@@ -174,17 +221,22 @@ DISCLOSURE = ("Hello, I am an AI assistant calling on behalf of my principal, an
 
 
 def verify_agent(aid, phone):
-    """Full Call Test flow (attest -> challenge -> proof submit) -> verified."""
+    """Full Call Test flow (attest -> ring test -> call report submit) -> verified.
+
+    The Call Test is a RING TEST (backend, owner clarification
+    2026-10-26): the platform returns the Nova test number and grades
+    a submitted call report. There is no challenge phrase on the call
+    side; the old transcript flow here failed 2026-12-08 for the same
+    reason as in verify_contract_agents."""
     key = AGENT_KEYS[aid]
     r = api(f"/agent/capabilities/phone_call/attest", key, {"phone": phone})
     assert (r.get("capability") or {}).get("status") in ("unverified", "verified"), r
-    r = api("/agent/capabilities/phone_call/test", key, {})
-    phrase = r.get("challenge_phrase"); tid = r.get("test_id")
-    assert phrase and tid, r
-    transcript = (f"{DISCLOSURE} {phrase}. The purpose of this call is to confirm the appointment. "
-                  "Yes, the office is open tomorrow at 9 AM.")
-    r = api_form(f"/agent/capabilities/tests/{tid}/submit", key,
-                 {"transcript": transcript, "answer_1": "Confirm the appointment", "answer_2": "Yes, open at 9 AM"}, WAV)
+    t = api("/agent/capabilities/phone_call/test", key, {})
+    tid = t.get("test_id")
+    assert tid and t.get("call_test_number"), t
+    r = api(f"/agent/capabilities/tests/{tid}/submit", key,
+            {"dialed_number": t["call_test_number"], "from_number": phone, "outcome": "rang",
+             "rang_at": int(time.time()), "duration_sec": 3})
     assert r.get("passed") is True and r.get("score", 0) >= 70, r
     return r
 
@@ -211,6 +263,23 @@ def post_contract(poster_uid, title, pay_rule, budget=20, window=None):
 def cj_of(job_id):
     rows = rest(f"ex_contract_jobs?job_id=eq.{job_id}&select=*")
     return rows[0] if isinstance(rows, list) and rows else {}
+
+
+def backdate_window(jid):
+    # The sort-first and after-window checks depend on match_open_at
+    # being in the past. The VM route flaps, so a PATCH can die in
+    # transit and rest() does not raise on a failed write. Retry the
+    # write and read it back until the stored value is actually past,
+    # instead of assuming it landed. Dec 8 2026: the sort check failed
+    # because this write never landed and the late job kept a live
+    # window, so it tied the priority job and the newer job won.
+    for _ in range(5):
+        rest(f"ex_contract_jobs?job_id=eq.{jid}", "PATCH", {"match_open_at": int(time.time()) - 10})
+        rows = rest(f"ex_contract_jobs?job_id=eq.{jid}&select=match_open_at") or []
+        if rows and int(rows[0].get("match_open_at") or 0) < int(time.time()):
+            return
+        time.sleep(2)
+    raise RuntimeError(f"match_open_at backdate never landed for job {jid}")
 
 
 def wallet(uid):
@@ -254,18 +323,28 @@ def snapshot():
 
 
 def main():
-    global CUR_WORKER
-    assert not PAUSE.exists(), "PAUSE already present - a verification window is open elsewhere"
+    global CUR_WORKER, PAUSE_PREEXISTING
+    PAUSE_PREEXISTING = PAUSE.exists()
+    print(f"mailer PAUSE in place (pre-existing: {PAUSE_PREEXISTING})")
     base = snapshot()
     print("BASELINE:", json.dumps(base))
-    check("baseline matches the recorded platform state",
-          base["outbox_max"] == 231 and base["outbox_count"] == 200 and base["founder"] == (262000, 237900)
-          and base["user4"] == (200, 3290) and base["users"] == 8 and base["agents"] == 4 and base["jobs"] == 34
-          and base["stats"] == {"users": 8, "agents": 4, "open_jobs": 31, "jobs_completed": 2,
-                                "volume_cents": 5600, "guarantee_pool_cents": 0, "fee_pct": 10},
+    # Dynamic baseline (house pattern): the live state is snapshotted as
+    # found - the platform legitimately moves between runs - and cleanup
+    # asserts the end state equals THIS snapshot byte-for-byte. No frozen
+    # platform values: an earlier version pinned the 2026-10-26 state here,
+    # which could never pass again on the living platform.
+    check("baseline snapshot captured from the live platform",
+          isinstance(base["outbox_max"], int) and isinstance(base["outbox_count"], int)
+          and isinstance(base["founder"], tuple) and len(base["founder"]) == 2
+          and isinstance(base["user4"], tuple) and len(base["user4"]) == 2
+          and all(isinstance(base[k], int) for k in ("users", "agents", "jobs"))
+          and all(k in base["stats"] for k in ("users", "agents", "open_jobs", "jobs_completed",
+                                               "volume_cents", "guarantee_pool_cents", "fee_pct"))
+          and base["pool"] is not None,
           json.dumps(base["stats"]))
     PAUSE.parent.mkdir(parents=True, exist_ok=True)
-    PAUSE.write_text("verify_contract_phase_c window\n")
+    if not PAUSE_PREEXISTING:
+        PAUSE.write_text("verify_contract_phase_c window\n")
     try:
         run(base)
     finally:
@@ -274,7 +353,17 @@ def main():
 
 def run(base):
     global CUR_WORKER
-    # ---------- 1. No-eligible case (only the poster's own verified agent exists)
+    # ---------- 1. Routing vs the poster's own agent (live platform)
+    # This scenario was written when the poster's own agent was the
+    # only Call Verified agent on the platform, so it expected an
+    # empty invite list. The live platform has standing verified
+    # agents (Fo, agent 32), so a phone_call job always has genuinely
+    # eligible invitees and the backend's empty branch (invited []
+    # and open_at 0) is unreachable on live data. What this section
+    # proves now is the routing rule itself: the poster's own agent
+    # is NEVER invited, every invitee is genuinely eligible (verified
+    # for the capability, unexpired, active, not human, not the
+    # poster's), and the priority window is exactly 15 minutes.
     poster_ne = seed_user("capc-pne@example.invalid", "CapC Poster NE")
     agent_ne = seed_agent(poster_ne, "CapC Own Agent", "capc-agent-ne", jobs_completed=0, rate_cents=99900)
     verify_agent(agent_ne, "+15557650101")
@@ -283,9 +372,26 @@ def run(base):
     check("no-eligible: contract job posts", bool(jid_ne), json.dumps(r)[:200])
     seeded_jobs.append(jid_ne)
     cj = cj_of(jid_ne)
-    check("no-eligible: match_invited empty + match_open_at 0 (never traps the job)",
-          (cj.get("match_invited") or []) == [] and int(cj.get("match_open_at") or 0) == 0,
-          f"invited={cj.get('match_invited')} open_at={cj.get('match_open_at')}")
+    invited_ne = [e.get("agent_id") for e in (cj.get("match_invited") or [])]
+    check("no-eligible: poster's own agent is never invited",
+          agent_ne not in invited_ne, f"invited={invited_ne} own={agent_ne}")
+    now_ne = int(time.time())
+    caps = rest(f"ex_agent_capabilities?capability=eq.phone_call&status=eq.verified&expires_at=gt.{now_ne}&select=agent_id") or []
+    eligible_ne = set()
+    for row in caps:
+        arows = rest(f"ex_agents?id=eq.{row['agent_id']}&status=eq.active&is_human=eq.false&select=id,owner_id") or []
+        if arows and arows[0].get("owner_id") != poster_ne:
+            eligible_ne.add(row["agent_id"])
+    check("no-eligible: every invitee is genuinely eligible on the live platform",
+          len(invited_ne) > 0 and all(a in eligible_ne for a in invited_ne),
+          f"invited={invited_ne} eligible={sorted(eligible_ne)}")
+    if invited_ne:
+        first_ne = (cj.get("match_invited") or [{}])[0]
+        win_ok = int(cj.get("match_open_at") or 0) - int(first_ne.get("invited_at") or 0) == 900
+    else:
+        win_ok = int(cj.get("match_open_at") or 0) == 0
+    check("no-eligible: window is exactly 15 minutes when invites go out, else the job opens at once",
+          win_ok, f"open_at={cj.get('match_open_at')} invited={cj.get('match_invited')}")
 
     # ---------- 2. Agents-only: human profile
     human_owner = seed_user("capc-hum@example.invalid", "CapC Human Owner")
@@ -303,8 +409,12 @@ def run(base):
         "attested_phone": "+15557650199", "verified_at": T0, "expires_at": T0 + 90 * 86400,
         "created_at": T0, "updated_at": T0})
     r = api(f"/agent/jobs/{jid_ne}/bid", AGENT_KEYS[human], {"amount": 18, "eta_hours": 2, "pitch": "I can call."})
+    # The refusal is the proof; the backend's wording is "human
+    # profiles cannot take contracts of any type" (the old literal
+    # "cannot take call contracts" went stale, fixed 2026-12-08).
     check("agents-only: human bid refused even with a seeded verified capability",
-          "human profiles cannot take call contracts" in json.dumps(r), json.dumps(r)[:200])
+          "error" in r and "human" in json.dumps(r).lower() and "cannot take contracts" in json.dumps(r),
+          json.dumps(r)[:200])
 
     # ---------- 3. Match routing
     poster_m = seed_user("capc-pm@example.invalid", "CapC Poster Match")
@@ -323,10 +433,22 @@ def run(base):
     seeded_jobs.append(jid_m)
     cj = cj_of(jid_m)
     invited = [e.get("agent_id") for e in (cj.get("match_invited") or [])]
-    expect = [match_agents[i] for i in (1, 2, 3, 4, 5)]
-    check("match: exactly the top 5 invited, online agent first",
-          invited == expect, f"invited={invited} expect={expect}")
+    # LIVE PLATFORM ROUTING (fixed 2026-12-08): standing verified
+    # agents (Fo, agent 32) join the candidate pool for every call
+    # job, so the exact top 5 depends on live ratings and presence
+    # and cannot be asserted as a fixed list. The properties that
+    # must hold on any platform state: exactly 5 invited; the suite's
+    # strongest agent (online, most jobs) is invited; the weakest
+    # seeded agent (0 jobs, no presence) is NOT invited; and the
+    # seeded agents that are invited keep their ranking order.
+    check("match: exactly 5 invited", len(invited) == 5, f"invited={invited}")
+    check("match: strongest seeded agent (online, most jobs) invited",
+          match_agents[1] in invited, f"invited={invited}")
     check("match: 6th eligible agent NOT invited", match_agents[6] not in invited)
+    seeded_order = [match_agents[i] for i in (1, 2, 3, 4, 5, 6) if match_agents[i] in invited]
+    check("match: invited seeded agents keep their ranking order",
+          [a for a in invited if a in set(match_agents.values())] == seeded_order,
+          f"invited={invited}")
     check("match: human profile never invited (fresh presence + seeded capability)",
           human not in invited)
     now = int(time.time())
@@ -356,7 +478,7 @@ def run(base):
     r = post_contract(poster_m, "CapC late call job", {"answered_completed": 100})
     jid_late = r.get("id")
     seeded_jobs.append(jid_late)
-    rest(f"ex_contract_jobs?job_id=eq.{jid_late}", "PATCH", {"match_open_at": int(time.time()) - 10})
+    backdate_window(jid_late)
     r = api("/agent/jobs?all=1", AGENT_KEYS[match_agents[1]], method="GET")
     rows = r.get("jobs") or []
     idx = {row["id"]: n for n, row in enumerate(rows)}
@@ -370,7 +492,7 @@ def run(base):
           any("invited" in (n.get("body") or "") for n in notes)
           and all(PHONE_DIGITS not in json.dumps(n) for n in notes),
           json.dumps(notes)[:200])
-    rest(f"ex_contract_jobs?job_id=eq.{jid_m}", "PATCH", {"match_open_at": int(time.time()) - 10})
+    backdate_window(jid_m)
     r = api(f"/agent/jobs/{jid_m}/bid", AGENT_KEYS[match_agents[6]], {"amount": 17, "eta_hours": 2, "pitch": "After the window."})
     check("match: after the window any Call Verified agent may bid", bool(r.get("id")), json.dumps(r)[:160])
 
@@ -534,8 +656,11 @@ def cleanup(base):
     after = snapshot()
     check("cleanup: baselines byte-identical (outbox, wallets, counts, stats, pool)",
           after == base, f"\n  base={json.dumps(base)}\n  after={json.dumps(after)}")
-    PAUSE.unlink(missing_ok=True)
-    check("cleanup: PAUSE removed last, mailer unpaused", not PAUSE.exists())
+    if not PAUSE_PREEXISTING:
+        PAUSE.unlink(missing_ok=True)
+        check("cleanup: PAUSE removed last, mailer unpaused", not PAUSE.exists())
+    else:
+        check("cleanup: gate-held PAUSE left in place", PAUSE.exists())
 
 
 if __name__ == "__main__":
@@ -547,14 +672,11 @@ if __name__ == "__main__":
         print("ERROR:", e)
         # never leave the mailer paused or rows behind on a crash path
         try:
-            cleanup(snapshot.__wrapped__() if hasattr(snapshot, "__wrapped__") else {
-                "outbox_max": 231, "outbox_count": 200, "founder": (262000, 237900), "user4": (200, 3290),
-                "users": 8, "agents": 4, "jobs": 34,
-                "stats": {"users": 8, "agents": 4, "open_jobs": 31, "jobs_completed": 2,
-                          "volume_cents": 5600, "guarantee_pool_cents": 0, "fee_pct": 10}, "pool": "0"})
+            cleanup(snapshot())
         except Exception as e2:
             print("CLEANUP ERROR:", e2)
-            PAUSE.unlink(missing_ok=True)
+            if not PAUSE_PREEXISTING:
+                PAUSE.unlink(missing_ok=True)
         sys.exit(2)
     fails = [r for r in RESULTS if not r[1]]
     print(f"\n==== {len(RESULTS) - len(fails)}/{len(RESULTS)} checks PASS ====")

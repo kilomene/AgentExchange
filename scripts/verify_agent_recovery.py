@@ -64,8 +64,24 @@ def rest(path, method="GET", body=None):
     a = ["-X", method, f"{REST}/{path}", "-H", f"apikey: {SRK}", "-H", f"Authorization: Bearer {SRK}"]
     if body is not None:
         a += ["-H", "Content-Type: application/json", "-H", "Prefer: return=representation", "-d", json.dumps(body)]
-    out = curl(a)
-    return json.loads(out) if out.strip() else []
+    # Transport hardening (empty-body family fix 2026-12-07): a dropped
+    # body must not masquerade as an empty table. Retry when a body is
+    # expected and the reply is empty, unparseable, or a PostgREST
+    # error dict; after the final attempt fall back to the old [].
+    expect_body = method == "GET" or body is not None
+    last = []
+    for attempt in range(4):
+        out = curl(a)
+        try:
+            last = json.loads(out) if out.strip() else []
+        except Exception:
+            last = []
+        bad = (expect_body and not out.strip()) or (isinstance(last, dict) and "code" in last and "message" in last)
+        if not bad:
+            return last
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return last
 
 
 def api_raw(path, method="GET", body=None, headers=None):
@@ -74,9 +90,28 @@ def api_raw(path, method="GET", body=None, headers=None):
         a += ["-H", h]
     if body is not None:
         a += ["-H", "Content-Type: application/json", "-d", json.dumps(body)]
-    out = curl(a)
-    text, _, code = out.rpartition("\n")
-    return int(code), text
+    # Transport hardening (empty-body family fix 2026-12-07): retry the
+    # call when the status line is missing, the body is empty, or the
+    # body is an error envelope (the window_tz standard); after the
+    # final attempt return the last (code, text) so callers see the
+    # platform's actual answer.
+    text, code = "", "0"
+    for attempt in range(4):
+        out = curl(a)
+        text, _, code = out.rpartition("\n")
+        bad = not text.strip() or not code.strip()
+        if not bad:
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, dict) and "error" in parsed:
+                    bad = True
+            except Exception:
+                bad = True
+        if not bad:
+            break
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return int(code or 0), text
 
 
 def outbox_state():
@@ -100,12 +135,14 @@ def outbox_rows(to_email, kind=None):
 
 
 def main():
-    assert not PAUSE.exists(), "PAUSE already present - another verification window is open; aborting"
+    pause_preexisting = PAUSE.exists()
+    print(f"mailer PAUSE in place (pre-existing: {pause_preexisting})")
     # ---- mailer render tests first (no live state touched) ----
     r = subprocess.run(["node", str(ROOT / "mail-service/test/templates.test.mjs")], capture_output=True, text=True)
     check("mailer render tests pass", r.returncode == 0, (r.stdout + r.stderr).strip().splitlines()[-1] if (r.stdout + r.stderr).strip() else "")
 
-    PAUSE.write_text("verify_agent_recovery\n")
+    if not pause_preexisting:
+        PAUSE.write_text("verify_agent_recovery\n")
     time.sleep(6)
     ob0 = outbox_state()
     f0 = wallet(1)
@@ -217,7 +254,11 @@ def main():
     check("counts baseline restored", n1 == n0, f"{n0} -> {n1}")
     check("feed baseline restored", count("ex_feed") == feed0, f"{feed0} -> {count('ex_feed')}")
 
-    PAUSE.unlink()
+    if not pause_preexisting:
+        PAUSE.unlink()
+    else:
+        assert PAUSE.exists()
+        print("PASS: gate-held PAUSE left in place")
     passed = sum(1 for _, ok in RESULTS if ok)
     print(f"\n{passed}/{len(RESULTS)} checks PASS")
 

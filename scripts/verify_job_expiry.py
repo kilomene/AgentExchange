@@ -90,22 +90,67 @@ def api(path, key=None, body=None, method="POST"):
         args += ["-H", f"X-API-Key: {key}"]
     if body is not None:
         args += ["-H", "content-type: application/json"]
-    raw = curl(args, json.dumps(body) if body is not None else None)
-    text, _, code = raw.rpartition("\n")
-    try:
-        parsed = json.loads(text) if text.strip() else {}
-    except Exception:
-        parsed = {"_raw": text}
-    return int(code), parsed
+    # Transport hardening (empty-body family fix 2026-12-07): retry the
+    # call when the status line is missing, the body is empty, or the
+    # body is an error envelope (the window_tz standard); after the
+    # final attempt return the last (code, parsed) so checks print the
+    # platform's actual answer.
+    parsed = {}
+    code = "0"
+    for attempt in range(4):
+        raw = curl(args, json.dumps(body) if body is not None else None)
+        text, _, code = raw.rpartition("\n")
+        try:
+            parsed = json.loads(text) if text.strip() else {}
+        except Exception:
+            parsed = {"_raw": text}
+        ok = bool(text.strip()) and int(code or 0) != 0 and not (isinstance(parsed, dict) and "error" in parsed) and "raw" not in parsed and "_raw" not in parsed
+        if ok:
+            break
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return int(code or 0), parsed
+
+
+def daemon_stop():
+    # The live daemon must be down before the flag flips true: while
+    # it is up it reads the same flag and expires real listings. Same
+    # stop first rule as the pot split suite.
+    subprocess.run(["systemctl", "stop", "exchange-sweeper"], check=False)
+    for _ in range(12):
+        r = subprocess.run(["systemctl", "is-active", "exchange-sweeper"],
+                           capture_output=True, text=True)
+        if r.stdout.strip() == "inactive":
+            return
+        time.sleep(5)
+    raise RuntimeError("exchange-sweeper did not stop")
+
+
+def daemon_start():
+    subprocess.run(["systemctl", "start", "exchange-sweeper"], check=False)
+    for _ in range(12):
+        r = subprocess.run(["systemctl", "is-active", "exchange-sweeper"],
+                           capture_output=True, text=True)
+        if r.stdout.strip() == "active":
+            return
+        time.sleep(5)
+    raise RuntimeError("exchange-sweeper did not start")
 
 
 def sweeper_once():
+    # Fail closed: an unscoped run with the flag true would expire
+    # real listings, so never run the one shot without seeded jobs.
+    assert seeded_jobs, "sweeper_once called with no seeded jobs"
     env = dict(__import__("os").environ)
     env.update({
         "SUPABASE_URL": ENV["SUPABASE_URL"],
         "SUPABASE_SERVICE_ROLE_KEY": SRK,
         "SWEEPER_ONLY": "expiry",
         "SWEEPER_ONCE": "1",
+        # Scope the one shot to the seeded probe jobs only: without
+        # this the duty scans the platform wide stale list and expires
+        # real listings while the flag is true.
+        "SWEEPER_JOB_IDS": ",".join(str(j) for j in seeded_jobs),
     })
     r = subprocess.run(["node", "sweeper/service.mjs"], cwd=ROOT, env=env,
                        capture_output=True, text=True, timeout=600)
@@ -172,14 +217,17 @@ def job_row(jid):
 
 
 def main():
-    assert not PAUSE.exists(), "PAUSE already present - a verification window is open elsewhere"
+    pause_preexisting = PAUSE.exists()
+    print(f"mailer PAUSE in place (pre-existing: {pause_preexisting})")
     ob0 = outbox_state()
     base_enabled = setting("job_expiry_enabled")
     base_grace = setting("job_expiry_grace_sec")
     PAUSE.parent.mkdir(parents=True, exist_ok=True)
-    PAUSE.write_text("verify_job_expiry window\n")
+    if not pause_preexisting:
+        PAUSE.write_text("verify_job_expiry window\n")
     time.sleep(6)
     try:
+        daemon_stop()
         poster, poster_key, poster_email = seed_user("poster", balance=100000)
         bidder_owner, bidder_key, bidder_email = seed_user("bidder")
         b_agent_key = "je-agent-" + hashlib.sha256(b"bidder").hexdigest()[:16]
@@ -293,9 +341,21 @@ def main():
             set_setting("job_expiry_enabled", base_enabled)
         if base_grace is not None:
             set_setting("job_expiry_grace_sec", base_grace)
+        # Restart only after the flag is back off, so the daemon never
+        # sees a true flag. A failed restart is a failed check, never
+        # a silent skip: the gate must not run on with the daemon down.
+        try:
+            daemon_start()
+            check("live daemon restarted", True, "")
+        except Exception as e:
+            check("live daemon restarted", False, str(e))
         ob1 = outbox_state()
         check("outbox restored to baseline", ob1[1] == ob0[1], f"{ob0} -> {ob1}")
-        PAUSE.unlink(missing_ok=True)
+        if not pause_preexisting:
+            PAUSE.unlink(missing_ok=True)
+        else:
+            assert PAUSE.exists()
+            print("PASS: gate-held PAUSE left in place")
 
     failed = [n for n, ok_ in RESULTS if not ok_]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")

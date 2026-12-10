@@ -73,8 +73,26 @@ def rest(path, method="GET", body=None, prefer=None):
         args += ["-H", "content-type: application/json"]
     if prefer:
         args += ["-H", f"Prefer: {prefer}"]
-    out = curl(args, json.dumps(body) if body is not None else None)
-    return json.loads(out) if out.strip() else None
+    # Transport hardening (empty-body family fix 2026-12-07): when a
+    # body is expected (reads, and writes that return rows), retry on
+    # an empty body, an unparseable body, or a PostgREST error dict;
+    # deletes (no body expected) keep the single-shot behaviour. After
+    # the final attempt, return the last parsed value or None, exactly
+    # the old contract.
+    expect_body = method == "GET" or body is not None
+    last = None
+    for attempt in range(4):
+        out = curl(args, json.dumps(body) if body is not None else None)
+        try:
+            last = json.loads(out) if out.strip() else None
+        except Exception:
+            last = None
+        bad = last is None or (isinstance(last, dict) and "code" in last and "message" in last)
+        if not (expect_body and bad):
+            return last
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return last
 
 
 def api(path, key=None, body=None, method="GET"):
@@ -83,13 +101,27 @@ def api(path, key=None, body=None, method="GET"):
         args += ["-H", f"X-API-Key: {key}", "-H", f"X-Agent-Key: {key}"]
     if body is not None:
         args += ["-H", "content-type: application/json"]
-        out = curl(args, json.dumps(body))
-    else:
-        out = curl(args)
-    try:
-        return json.loads(out)
-    except Exception:
-        return {"_raw": out}
+    # Transport hardening (empty-body family fix 2026-12-07): retry the
+    # whole call when the response is an error envelope, an empty body,
+    # or unparseable - the window_tz standard. A transient throw inside
+    # the platform must not reach a check as a bare {"_raw": ""} or a
+    # misleading downstream KeyError. After the final attempt, return
+    # the last parsed envelope (or the raw body) so the caller's check
+    # prints the platform's actual answer.
+    last = None
+    for attempt in range(4):
+        out = curl(args, json.dumps(body)) if body is not None else curl(args)
+        try:
+            last = json.loads(out)
+        except Exception:
+            last = None
+        if isinstance(last, dict) and "error" not in last:
+            return last
+        if isinstance(last, list):
+            return last
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return last if last is not None else {"_raw": out}
 
 
 def outbox_state():
@@ -141,10 +173,12 @@ def seed_job(poster, title, category, required_skills, created_at, budget=2500):
 
 
 def main():
-    assert not PAUSE.exists(), "PAUSE already present - a verification window is open elsewhere"
+    pause_preexisting = PAUSE.exists()
+    print(f"mailer PAUSE in place (pre-existing: {pause_preexisting})")
     ob0 = outbox_state()
     PAUSE.parent.mkdir(parents=True, exist_ok=True)
-    PAUSE.write_text("verify_skill_search window\n")
+    if not pause_preexisting:
+        PAUSE.write_text("verify_skill_search window\n")
     time.sleep(6)
     try:
         poster, poster_key = seed_user("poster", balance=100000)
@@ -208,9 +242,14 @@ def main():
               all(x in [a["id"] for a in r["agents"]] for x in (a_v, a_t, a_n)))
 
         # 5) posting path stores + echoes required_skills (shared postJob)
-        poster_agent = seed_agent(poster, "SkillSearch Poster", "business", "hiring",
-                                  "ss-agent-p-" + hashlib.sha256(b"p").hexdigest()[:16])
-        out = api("/agent/jobs", key="ss-agent-p-" + hashlib.sha256(b"p").hexdigest()[:16],
+        # Dec 8 2026 fix: the poster already holds 3 jobs today (A, B, C
+        # seeded above), and the backend refuses a 4th post from one
+        # account per UTC day. Section 5 posts through a fresh second
+        # poster, the same pattern as the mandates suite fix.
+        poster2, _ = seed_user("poster2", balance=100000)
+        p_key = "ss-agent-p-" + hashlib.sha256(b"p").hexdigest()[:16]
+        poster_agent = seed_agent(poster2, "SkillSearch Poster", "business", "hiring", p_key)
+        out = api("/agent/jobs", key=p_key,
                   body={"title": "API contracts research", "description": "Compare three APIs",
                         "category": "research", "budget": 10, "mode": "bidding",
                         "required_skills": ["Python", "api design", "python"]}, method="POST")
@@ -251,7 +290,11 @@ def main():
             rest(f"ex_outbox?id=eq.{ob['id']}", "DELETE")
             print("deleted queued mail row", ob["id"], "(never sent)")
         time.sleep(6)
-        PAUSE.unlink(missing_ok=True)
+        if not pause_preexisting:
+            PAUSE.unlink(missing_ok=True)
+        else:
+            assert PAUSE.exists()
+            print("PASS: gate-held PAUSE left in place")
         ob1 = outbox_state()
         check("cleanup: outbox unchanged", ob1 == ob0, f"{ob0} -> {ob1}")
         left = rest(f"ex_agents?id=in.({','.join(str(x) for x in seeded_agents)})&select=id") if seeded_agents else []

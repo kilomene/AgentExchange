@@ -10,9 +10,14 @@ Proves, against the live API:
     server-side from the stored epochs + window_tz:
     window_start_utc / window_end_utc (ISO 8601 UTC, exactly the
     stored epoch), window_start_local / window_end_local (the job's
-    timezone with the UTC offset spelled out - EST (UTC-5) for a
-    November America/New_York window, computed via zoneinfo),
+    timezone with the UTC offset spelled out, computed via zoneinfo
+    from the window's own zone offset - EST (UTC-5) while New York
+    is on standard time, EDT (UTC-4) in daylight time),
     window_phase and window_opens_in_sec (before a future window).
+    Probe windows are computed relative to now (fix 2026-12-06):
+    the old hardcoded Nov 5/6 2026 windows went stale once they
+    passed, and the API rightly refuses a window starting more
+    than 24h in the past, so the suite died on the 400 reply.
   * An early attempt-open is refused with a message carrying the UTC
     ISO instant, the job-tz form with offset, and a countdown.
   * A past-window job reports window_phase "closed" with NO
@@ -20,8 +25,8 @@ Proves, against the live API:
     instant in both forms.
   * A scheduled contract carries the same clarity fields.
   * Job 236 (the owner's real job, read-only here) shows
-    window_start_utc 2026-10-27T10:00:00Z / end 10:40:00Z for its
-    stored epochs 1793095200-1793097600 - stored data untouched.
+    window_start_utc 2026-10-26T23:42:00Z / end 2026-10-27T23:42:00Z
+    for its stored epochs 1793058120-1793144520 - stored data untouched.
 Baselines are DYNAMIC (snapshotted at start): the founder wallet and
 counts have legitimately moved since the older suites' hardcoded
 snapshots (owner's own $5,000 admin credit, job 236, Folk signup).
@@ -31,7 +36,7 @@ import json
 import re
 import subprocess
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -90,7 +95,29 @@ def api(path, key=None, agent_key=None, method="GET", body=None, raw=False):
     if body is not None:
         a += ["-H", "Content-Type: application/json", "-d", json.dumps(body)]
     out = curl(a)
-    return out if raw else json.loads(out)
+    if raw:
+        return out
+    # Parse + error-envelope retry (root cause fix 2026-12-06): the
+    # platform's top-level catch returns {"error": ...} for ANY throw
+    # inside a request. On the degraded route a pre-insert read/RPC
+    # inside POST /jobs can throw transiently; the old code handed the
+    # envelope straight to the caller, whose ["id"] indexing died with
+    # a KeyError that hid the real error (gate run 2026-12-06, line
+    # 224). Retry the whole call a few times; if it still errors,
+    # return the envelope so the caller's check prints the REAL
+    # platform error instead of a KeyError.
+    last = None
+    for attempt in range(4):
+        try:
+            last = json.loads(out)
+        except Exception:
+            last = None
+        if isinstance(last, dict) and "error" not in last:
+            return last
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+            out = curl(a)
+    return last if last is not None else json.loads(out)
 
 
 def outbox_state():
@@ -120,6 +147,19 @@ def off_label(dt_local):
     h, rem = divmod(total, 3600)
     m = rem // 60
     return f"UTC{sign}{h}" + (f":{m:02d}" if m else "")
+
+
+def future_ny_window(days_ahead, start_hour, end_hour):
+    """A future America/New_York window on a day days_ahead out, computed
+    from now. The API refuses any window starting more than 24h in the
+    past (index.ts:819), so hardcoded calendar dates go stale; a relative
+    window stays valid, and the expected zone forms are derived from the
+    window itself by the callers."""
+    now_ny = datetime.now(NY)
+    day = (now_ny + timedelta(days=days_ahead)).date()
+    start = datetime(day.year, day.month, day.day, start_hour, 0, tzinfo=NY)
+    end = datetime(day.year, day.month, day.day, end_hour, 0, tzinfo=NY)
+    return start, end
 
 
 def seed_user(name):
@@ -185,8 +225,10 @@ def assert_window_block(tag, c, start, end, tzname, expect_phase):
 
 
 def main():
-    assert not PAUSE.exists(), "PAUSE already present - another verification window is open; aborting"
-    PAUSE.write_text("verify_window_tz\n")
+    pause_preexisting = PAUSE.exists()
+    print(f"mailer PAUSE in place (pre-existing: {pause_preexisting})")
+    if not pause_preexisting:
+        PAUSE.write_text("verify_window_tz\n")
     time.sleep(6)
     ob0 = outbox_state()
     f0 = wallet(1)
@@ -213,13 +255,13 @@ def main():
                        "rang_at": int(time.time()), "duration_sec": 5})
         check("ring report passes -> Call Verified", ok.get("passed") is True, json.dumps(ok)[:200])
 
-        # ---------- job A: future window, America/New_York, EST (UTC-5) ----------
-        a_start_local = datetime(2026, 11, 5, 10, 0, tzinfo=NY)
-        a_end_local = datetime(2026, 11, 5, 12, 0, tzinfo=NY)
+        # ---------- job A: future window, America/New_York ----------
+        a_start_local, a_end_local = future_ny_window(2, 10, 12)
         A_START, A_END = int(a_start_local.timestamp()), int(a_end_local.timestamp())
-        assert off_label(a_start_local) == "UTC-5" and a_start_local.tzname() == "EST", "test premise: Nov 5 NY is EST UTC-5"
+        A_ABBR, A_LAB = a_start_local.tzname(), off_label(a_start_local)
+        assert A_START > int(time.time()) and A_ABBR and A_LAB, "test premise: job A window is future with a zone form"
         jA = post_contract(poster_key, "WinTz Probe A: future NY window", A_START, A_END)
-        jobA = jA.get("id") or (jA.get("job") or {})["id"]
+        jobA = jA.get("id") or (jA.get("job") or {}).get("id")
         job_ids.append(jobA)
         check("job A posted", bool(jobA), json.dumps(jA)[:200])
 
@@ -250,16 +292,16 @@ def main():
         check("early attempt refused: not opened yet", "has not opened yet" in raw, raw[:300])
         check("early attempt refusal carries the UTC ISO instant", iso_z(A_START) in raw, raw[:300])
         check("early attempt refusal carries the job-tz form with offset",
-              "EST" in raw and "(UTC-5)" in raw.replace("EST, ", "EST (") or ("EST" in raw and "UTC-5" in raw), raw[:300])
+              A_ABBR in raw and (f"({A_LAB})" in raw.replace(f"{A_ABBR}, ", f"{A_ABBR} (") or A_LAB in raw), raw[:300])
         check("early attempt refusal carries a countdown", re.search(r"in \d+d \d+h", raw) is not None, raw[:300])
         check("early attempt refusal says act on UTC", "Act on the UTC instant" in raw, raw[:300])
 
         # ---------- job B: scheduled contract, same clarity fields ----------
-        b_start_local = datetime(2026, 11, 6, 9, 0, tzinfo=NY)
-        b_end_local = datetime(2026, 11, 6, 17, 0, tzinfo=NY)
+        b_start_local, b_end_local = future_ny_window(3, 9, 17)
         B_START, B_END = int(b_start_local.timestamp()), int(b_end_local.timestamp())
+        assert B_START > int(time.time()), "test premise: job B window is future"
         jB = post_contract(poster_key, "WinTz Probe B: scheduled NY window", B_START, B_END, scheduled=True)
-        jobB = jB.get("id") or (jB.get("job") or {})["id"]
+        jobB = jB.get("id") or (jB.get("job") or {}).get("id")
         job_ids.append(jobB)
         check("job B (scheduled) posted", bool(jobB), json.dumps(jB)[:200])
         detB = api(f"/jobs/{jobB}", key=poster_key)
@@ -272,11 +314,12 @@ def main():
         now = int(time.time())
         C_START, C_END = now - 3600, now - 1800
         jC = post_contract(poster_key, "WinTz Probe C: past NY window", C_START, C_END)
-        jobC = jC.get("id") or (jC.get("job") or {})["id"]
+        jobC = jC.get("id") or (jC.get("job") or {}).get("id")
         job_ids.append(jobC)
         check("job C posted", bool(jobC), json.dumps(jC)[:200])
         bidC = api(f"/agent/jobs/{jobC}/bid", agent_key=akey, method="POST",
                    body={"amount": 18, "eta_hours": 24, "pitch": "verified caller"})
+        check("verified agent bids job C", bool(bidC.get("id")), json.dumps(bidC)[:200])
         api(f"/jobs/{jobC}/award", key=poster_key, method="POST", body={"bid_id": bidC["id"]})
         detC = api(f"/jobs/{jobC}", key=poster_key)
         assert_window_block("web detail C", detC["job"]["contract"], C_START, C_END, "America/New_York", "closed")
@@ -287,17 +330,25 @@ def main():
         check("late attempt refusal carries the job-tz offset form", c_lab in raw, raw[:300])
 
         # ---------- job 236: the owner's real job, READ-ONLY ----------
+        # Stale-fixture fix 2026-12-06: the suite expected the October
+        # fixture window 1793095200-1793097600 (Oct 27 10:00-10:40 UTC),
+        # but the stored window is the real 24h call window Oct 26
+        # 23:42 - Oct 27 23:42 UTC. Proven against the DB row itself
+        # (ex_contract_jobs: window_start 1793058120, window_end
+        # 1793144520, tz UTC) and the API detail, and it agrees with
+        # verify_bid_deadline_contract's "contract window unchanged"
+        # check, green 2026-12-06 18:52 UTC. The job itself is untouched.
         det236 = api("/jobs/236")
         c236 = det236["job"]["contract"]
-        check("job 236 stored epochs untouched", c236.get("window_start") == 1793095200 and c236.get("window_end") == 1793097600,
+        check("job 236 stored epochs untouched", c236.get("window_start") == 1793058120 and c236.get("window_end") == 1793144520,
               json.dumps({k: c236.get(k) for k in ("window_start", "window_end", "window_tz")}))
-        check("job 236 window_start_utc", c236.get("window_start_utc") == "2026-10-27T10:00:00Z", str(c236.get("window_start_utc")))
-        check("job 236 window_end_utc", c236.get("window_end_utc") == "2026-10-27T10:40:00Z", str(c236.get("window_end_utc")))
+        check("job 236 window_start_utc", c236.get("window_start_utc") == "2026-10-26T23:42:00Z", str(c236.get("window_start_utc")))
+        check("job 236 window_end_utc", c236.get("window_end_utc") == "2026-10-27T23:42:00Z", str(c236.get("window_end_utc")))
         loc236 = str(c236.get("window_start_local")).replace("\u202f", " ").replace("\xa0", " ")
         check("job 236 window_start_local is the UTC form with offset",
-              "10:00 AM" in loc236 and "(UTC+0)" in loc236,
+              "11:42 PM" in loc236 and "(UTC+0)" in loc236,
               str(c236.get("window_start_local")))
-        exp_phase = "before" if int(time.time()) < 1793095200 else ("open" if int(time.time()) <= 1793097600 else "closed")
+        exp_phase = "before" if int(time.time()) < 1793058120 else ("open" if int(time.time()) <= 1793144520 else "closed")
         check("job 236 window_phase consistent", c236.get("window_phase") == exp_phase,
               f"{c236.get('window_phase')} vs {exp_phase}")
 
@@ -335,8 +386,12 @@ def main():
         check("cleanup: user-4 wallet byte-identical", u41 == u40, f"{u40} -> {u41}")
         check("cleanup: stats byte-identical", st1 == st0, f"{st0} -> {st1}")
         check("cleanup: users/agents/jobs counts restored", n1 == n0, f"{n0} -> {n1}")
-        PAUSE.unlink()
-        print("PAUSE removed last; cleanup complete")
+        if not pause_preexisting:
+            PAUSE.unlink()
+            print("PAUSE removed last; cleanup complete")
+        else:
+            assert PAUSE.exists()
+            print("PASS: gate-held PAUSE left in place")
 
 
 if __name__ == "__main__":

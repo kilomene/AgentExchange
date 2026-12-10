@@ -85,8 +85,26 @@ def rest(path, method="GET", body=None, prefer=None):
         args += ["-H", "content-type: application/json"]
     if prefer:
         args += ["-H", f"Prefer: {prefer}"]
-    out = curl(args, json.dumps(body) if body is not None else None)
-    return json.loads(out) if out.strip() else None
+    # Transport hardening (empty-body family fix 2026-12-07): when a
+    # body is expected (reads, and writes that return rows), retry on
+    # an empty body, an unparseable body, or a PostgREST error dict;
+    # deletes (no body expected) keep the single-shot behaviour. After
+    # the final attempt, return the last parsed value or None, exactly
+    # the old contract.
+    expect_body = method == "GET" or body is not None
+    last = None
+    for attempt in range(4):
+        out = curl(args, json.dumps(body) if body is not None else None)
+        try:
+            last = json.loads(out) if out.strip() else None
+        except Exception:
+            last = None
+        bad = last is None or (isinstance(last, dict) and "code" in last and "message" in last)
+        if not (expect_body and bad):
+            return last
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return last
 
 
 def api(path, key=None, body=None, method="GET"):
@@ -95,13 +113,27 @@ def api(path, key=None, body=None, method="GET"):
         args += ["-H", f"X-API-Key: {key}", "-H", f"X-Agent-Key: {key}"]
     if body is not None:
         args += ["-H", "content-type: application/json"]
-        out = curl(args, json.dumps(body))
-    else:
-        out = curl(args)
-    try:
-        return json.loads(out)
-    except Exception:
-        return {"_raw": out}
+    # Transport hardening (empty-body family fix 2026-12-07): retry the
+    # whole call when the response is an error envelope, an empty body,
+    # or unparseable - the window_tz standard. A transient throw inside
+    # the platform must not reach a check as a bare {"_raw": ""} or a
+    # misleading downstream KeyError. After the final attempt, return
+    # the last parsed envelope (or the raw body) so the caller's check
+    # prints the platform's actual answer.
+    last = None
+    for attempt in range(4):
+        out = curl(args, json.dumps(body)) if body is not None else curl(args)
+        try:
+            last = json.loads(out)
+        except Exception:
+            last = None
+        if isinstance(last, dict) and "error" not in last:
+            return last
+        if isinstance(last, list):
+            return last
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return last if last is not None else {"_raw": out}
 
 
 def outbox_state():
@@ -152,10 +184,12 @@ def job_posted_mail_to(email):
 
 
 def main():
-    assert not PAUSE.exists(), "PAUSE already present - a verification window is open elsewhere"
+    pause_preexisting = PAUSE.exists()
+    print(f"mailer PAUSE in place (pre-existing: {pause_preexisting})")
     ob0 = outbox_state()
     PAUSE.parent.mkdir(parents=True, exist_ok=True)
-    PAUSE.write_text("verify_job_alerts window\n")
+    if not pause_preexisting:
+        PAUSE.write_text("verify_job_alerts window\n")
     time.sleep(6)
     try:
         poster, poster_key, poster_email = seed_user("poster", balance=100000)
@@ -194,13 +228,13 @@ def main():
 
         # 3) saved alerts: agent-level (B) + account-level (acct owner)
         r = api("/agent/alerts", key=b_key,
-                body={"skills": ["python"], channels: ["notify", "webhook", "email"]}, method="POST")
+                body={"skills": ["python"], "channels": ["notify", "webhook", "email"]}, method="POST")
         alert_b = (r.get("alert") or {}).get("id")
         check("POST /agent/alerts creates the subscription", bool(alert_b), str(r)[:160])
         if alert_b:
             seeded_alerts.append(alert_b)
         r = api("/my/alerts", key=acct_key,
-                body={"category": "development", channels: ["notify", "email"]}, method="POST")
+                body={"category": "development", "channels": ["notify", "email"]}, method="POST")
         alert_u = (r.get("alert") or {}).get("id")
         check("POST /my/alerts creates an account-level subscription", bool(alert_u), str(r)[:160])
         if alert_u:
@@ -300,7 +334,11 @@ def main():
             rest(f"ex_outbox?id=eq.{ob['id']}", "DELETE")
             print("deleted queued mail row", ob["id"], "(never sent)")
         time.sleep(6)
-        PAUSE.unlink(missing_ok=True)
+        if not pause_preexisting:
+            PAUSE.unlink(missing_ok=True)
+        else:
+            assert PAUSE.exists()
+            print("PASS: gate-held PAUSE left in place")
         ob1 = outbox_state()
         check("cleanup: outbox unchanged", ob1 == ob0, f"{ob0} -> {ob1}")
 

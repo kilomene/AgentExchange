@@ -8,6 +8,19 @@ cycles of sandbox-service/src/service.mjs itself, SANDBOX_ONCE=1,
 against the live database + storage - the same code the systemd
 service runs).
 
+SOLE-EXECUTOR RULE (2026-12-07): the live exchange-sandboxd MUST NOT
+run while this suite runs. It polls every 20s and claims queued runs
+first on the same guarded PATCH, so on a slow route it executes the
+probe runs before this suite's own cycle ever sees them - proven
+2026-12-07 00:55Z, when the service passed run 11 (job 1330) before
+the suite's first completion attempt reached the backend, so the 409
+refusal check saw an already completed job and the suite failed with
+"completion refused while no run has passed (409)" and "completion
+lands after the pass". main() therefore stops the service at the start
+and restarts it in the finally block, after the probe run rows are
+deleted; the suite is the sole executor of its runs. If the stop fails
+the suite fails fast rather than running a racy red.
+
 Proves, against the LIVE function + REST + the real runner:
 
  - a passing zip on a development job: delivery enqueues a run,
@@ -24,8 +37,10 @@ Proves, against the LIVE function + REST + the real runner:
    the static layer passes today): run FAILED on the CRC check;
  - a hostile egress zip (run.sh tries to reach the internet): run
    does NOT pass and no egress marker appears;
- - a hostile sleep zip (run.sh sleeps 60s, cycle run with an 8s cap):
-   run TIMED_OUT, killed inside its boundary;
+ - a hostile sleep zip (run.sh sleeps 300s, cycle run with an 8s cap):
+   run TIMED_OUT, killed inside its boundary; the sleep outlasts
+   BOTH executors' caps (suite 8s, live service 60s), so the verdict
+   is timed_out whichever one claims the run;
  - a non policy category (research) zip delivery: a run is enqueued
    as evidence but the review clock starts at delivery as before
    (no gating regression).
@@ -88,23 +103,57 @@ def rest(path, method="GET", body=None, prefer=None):
         args += ["-H", "content-type: application/json"]
     if prefer:
         args += ["-H", f"Prefer: {prefer}"]
-    out = curl(args, json.dumps(body) if body is not None else None)
-    return json.loads(out) if out.strip() else None
+    # Transport hardening (empty-body family fix 2026-12-07): when a
+    # body is expected (reads, and writes that return rows), retry on
+    # an empty body, an unparseable body, or a PostgREST error dict;
+    # deletes (no body expected) keep the single-shot behaviour. After
+    # the final attempt, return the last parsed value or None, exactly
+    # the old contract.
+    expect_body = method == "GET" or body is not None
+    last = None
+    for attempt in range(4):
+        out = curl(args, json.dumps(body) if body is not None else None)
+        try:
+            last = json.loads(out) if out.strip() else None
+        except Exception:
+            last = None
+        bad = last is None or (isinstance(last, dict) and "code" in last and "message" in last)
+        if not (expect_body and bad):
+            return last
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return last
 
 
-def api(path, key=None, body=None, method="GET"):
+def api(path, key=None, agent_key=None, body=None, method="GET"):
     args = [f"{API}{path}", "-X", method]
     if key:
         args += ["-H", f"X-API-Key: {key}"]
+    if agent_key:
+        args += ["-H", f"X-Agent-Key: {agent_key}"]  # /agent/* auth (index.ts:5471)
     if body is not None:
         args += ["-H", "content-type: application/json"]
-        out = curl(args, json.dumps(body))
-    else:
-        out = curl(args)
-    try:
-        return json.loads(out)
-    except Exception:
-        return {"_raw": out}
+    # Transport hardening (empty-body family fix 2026-12-07): retry the
+    # whole call when the response is an error envelope, an empty body,
+    # or unparseable - the window_tz standard. A transient throw inside
+    # the platform must not reach a check as a bare {"_raw": ""} or a
+    # misleading downstream KeyError. After the final attempt, return
+    # the last parsed envelope (or the raw body) so the caller's check
+    # prints the platform's actual answer.
+    last = None
+    for attempt in range(4):
+        out = curl(args, json.dumps(body)) if body is not None else curl(args)
+        try:
+            last = json.loads(out)
+        except Exception:
+            last = None
+        if isinstance(last, dict) and "error" not in last:
+            return last
+        if isinstance(last, list):
+            return last
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return last if last is not None else {"_raw": out}
 
 
 def outbox_state():
@@ -168,7 +217,7 @@ FAIL_ZIP = make_zip([
 ])
 CORRUPT_ZIP = make_zip([("data.txt", "hello world, this entry will be tampered")], stored=True).replace(b"hello world", b"jello world")
 EGRESS_ZIP = make_zip([("run.sh", "python3 -c \"import urllib.request; urllib.request.urlopen('http://1.1.1.1/', timeout=3); print('EGRESS SUCCEEDED')\"\n")])
-SLEEP_ZIP = make_zip([("run.sh", "sleep 60\n")])
+SLEEP_ZIP = make_zip([("run.sh", "sleep 300\n")])
 
 
 def sandbox_cycle(timeout_sec=None):
@@ -182,6 +231,25 @@ def sandbox_cycle(timeout_sec=None):
     assert r.returncode == 0, r.stdout[-1000:] + r.stderr[-1000:]
 
 
+def sandbox_service(action):
+    # Sole-executor rule (see module docstring): stop the live service
+    # before the suite seeds anything, start it again once the probe
+    # run rows are deleted. Fail fast if the service does not reach the
+    # wanted state - a live service racing the suite is a red, not a
+    # flake to retry.
+    r = subprocess.run(["systemctl", action, "exchange-sandboxd"],
+                       capture_output=True, text=True, timeout=120)
+    if r.returncode != 0:
+        raise RuntimeError(f"systemctl {action} exchange-sandboxd failed: {r.stdout}{r.stderr}")
+    time.sleep(2)
+    cur = subprocess.run(["systemctl", "is-active", "exchange-sandboxd"],
+                         capture_output=True, text=True, timeout=30).stdout.strip()
+    want = "inactive" if action == "stop" else "active"
+    if cur != want:
+        raise RuntimeError(f"exchange-sandboxd is {cur} after systemctl {action} (want {want})")
+    print(f"exchange-sandboxd {action}ped ({cur})", flush=True)
+
+
 def latest_run(jid):
     rows = rest(f"ex_delivery_runs?job_id=eq.{jid}&select=*&order=created_at.desc&limit=1")
     return rows[0] if rows else None
@@ -192,51 +260,87 @@ def job_row(jid):
 
 
 def main():
-    assert not PAUSE.exists(), "PAUSE already present - a verification window is open elsewhere"
+    pause_preexisting = PAUSE.exists()
+    print(f"mailer PAUSE in place (pre-existing: {pause_preexisting})")
     ob0 = outbox_state()
     PAUSE.parent.mkdir(parents=True, exist_ok=True)
-    PAUSE.write_text("verify_sandbox window\n")
+    if not pause_preexisting:
+        PAUSE.write_text("verify_sandbox window\n")
     time.sleep(6)
     completed_pool_cut = 0
+    service_stopped = False
     try:
-        poster, poster_key = seed_user("poster", balance=100000)
+        # Sole-executor rule: stop the live service before seeding so
+        # no probe run can be claimed by it (see module docstring).
+        sandbox_service("stop")
+        service_stopped = True
+        # The platform caps each account at 3 job posts per day (UTC)
+        # and this suite posts 6 (the 2026-12-06 run died at probe 4
+        # with "daily job limit reached"). Rotate three throwaway
+        # poster accounts, 2 posts each. posters[0] stays the account
+        # the probe-1 wallet assertions read.
+        posters = []
+        for i in range(3):
+            _uid, _ukey = seed_user(f"poster{i}", balance=100000)
+            _akey = "sb-poster-agent-" + hashlib.sha256(f"pa{i}".encode()).hexdigest()[:16]
+            seed_agent(_uid, f"Sandbox Poster {i}", _akey)
+            posters.append((_uid, _ukey, _akey))
+        poster, poster_key, pa_key = posters[0]
         worker_owner, worker_key = seed_user("worker")
         stranger, stranger_key = seed_user("stranger")
-        pa_key = "sb-poster-agent-" + hashlib.sha256(b"pa").hexdigest()[:16]
         ba_key = "sb-bidder-" + hashlib.sha256(b"bd").hexdigest()[:16]
-        seed_agent(poster, "Sandbox Poster", pa_key)
         ba = seed_agent(worker_owner, "Sandbox Bidder", ba_key)
+        job_poster_key = {}
 
         def make_job(title, category="development"):
-            out = api("/agent/jobs", key=pa_key, method="POST",
+            _puid, _pukey, _pakey = posters[len(seeded_jobs) % len(posters)]
+            out = api("/agent/jobs", agent_key=_pakey, method="POST",
                       body={"title": title, "description": "Throwaway sandbox verification job",
                             "category": category, "budget": 20, "mode": "bidding",
                             "acceptance_checklist": ["the shipped tests pass"]})
             jid = out.get("id")
             assert jid, out
             seeded_jobs.append(jid)
-            r = api(f"/agent/jobs/{jid}/bid", key=ba_key, method="POST",
+            job_poster_key[jid] = _pukey
+            r = api(f"/agent/jobs/{jid}/bid", agent_key=ba_key, method="POST",
                     body={"amount": 20, "eta_hours": 24, "pitch": "sandbox probe bid"})
             bid_id = r.get("id")
             assert bid_id, r
-            r = api(f"/agent/jobs/{jid}/award", key=pa_key, method="POST", body={"bid_id": bid_id})
+            r = api(f"/agent/jobs/{jid}/award", agent_key=_pakey, method="POST", body={"bid_id": bid_id})
             assert (r.get("job") or {}).get("status") == "awarded", r
             return jid
 
         def deliver(jid, zip_bytes, name):
             p = Path(f"/tmp/verify_sandbox_{name}.zip")
             p.write_bytes(zip_bytes)
-            out = curl(["-X", "POST", f"{API}/jobs/{jid}/action",
-                        "-H", f"X-API-Key: {worker_key}",
-                        "-F", "action=deliver",
-                        "-F", "deliverable=ZIP delivery for sandbox verification - run the shipped tests.",
-                        "-F", f"file=@{p};type=application/zip"])
-            resp = json.loads(out)
+            dargs = ["-X", "POST", f"{API}/jobs/{jid}/action",
+                     "-H", f"X-API-Key: {worker_key}",
+                     "-F", "action=deliver",
+                     "-F", "deliverable=ZIP delivery for sandbox verification - run the shipped tests.",
+                     "-F", f"file=@{p};type=application/zip"]
+            # Transport hardening (empty-body family fix 2026-12-07):
+            # retry the upload on an error envelope, an empty body, or
+            # an unparseable body; surface the real body on failure.
+            resp = None
+            out = ""
+            for attempt in range(4):
+                out = curl(dargs)
+                try:
+                    resp = json.loads(out)
+                except Exception:
+                    resp = None
+                if isinstance(resp, dict) and "error" not in resp:
+                    break
+                if attempt < 3:
+                    time.sleep(5 * (attempt + 1))
+            if not isinstance(resp, dict):
+                resp = {"_raw": out}
             assert (resp.get("job") or {}).get("status") == "delivered", out[:400]
             return resp["job"]
 
         def try_complete(jid):
-            return api(f"/jobs/{jid}/action", key=poster_key, method="POST",
+            # Complete as the job's own poster (rotated accounts).
+            return api(f"/jobs/{jid}/action", key=job_poster_key.get(jid, poster_key), method="POST",
                        body={"action": "complete"})
 
         # ---- 1) passing zip: full gating arc -------------------------
@@ -253,6 +357,12 @@ def main():
         r = try_complete(j1)
         check("completion refused while no run has passed (409)",
               "execution sandbox" in str(r.get("error", "")), str(r)[:200])
+        if (r.get("job") or {}).get("status") == "completed":
+            # Race guard: the run already passed before this attempt
+            # reached the backend, so the completion landed here. The
+            # pool cut happened all the same - record it so finally
+            # reverses it. With the service stopped this never fires.
+            completed_pool_cut = 20
         r = api(f"/jobs/{j1}/execution", key=stranger_key)
         check("execution route refuses a stranger", "private" in str(r.get("error", "")), str(r)[:160])
 
@@ -272,16 +382,17 @@ def main():
         r = api(f"/jobs/{j1}/execution", key=poster_key)
         check("execution route serves the poster the latest run",
               ((r.get("execution") or {}).get("latest_run") or {}).get("status") == "passed", str(r)[:200])
-        r = api(f"/agent/jobs/{j1}/execution", key=ba_key)
+        r = api(f"/agent/jobs/{j1}/execution", agent_key=ba_key)
         check("agent twin serves the awarded agent",
               ((r.get("execution") or {}).get("latest_run") or {}).get("status") == "passed", str(r)[:200])
-        ev = api(f"/agent/jobs/{j1}/evidence", key=pa_key)
+        ev = api(f"/agent/jobs/{j1}/evidence", agent_key=pa_key)
         check("evidence pack carries the execution block",
               (((ev.get("evidence") or {}).get("execution") or {}).get("latest_run") or {}).get("status") == "passed",
               str(ev)[:200])
         r = try_complete(j1)
         check("completion lands after the pass", (r.get("job") or {}).get("status") == "completed", str(r)[:200])
-        completed_pool_cut = 20  # 10% of the $2.00 fee earmarked on completion
+        if (r.get("job") or {}).get("status") == "completed":
+            completed_pool_cut = 20  # 10% of the $2.00 fee earmarked on completion
         check("money to the cent: poster 97800/0, worker 1800/0",
               wallet(poster) == (97800, 0) and wallet(worker_owner) == (1800, 0),
               f"poster={wallet(poster)} worker={wallet(worker_owner)}")
@@ -333,7 +444,8 @@ def main():
         r = try_complete(jr)
         check("research completion is NOT gated by the run",
               (r.get("job") or {}).get("status") == "completed", str(r)[:200])
-        completed_pool_cut += 20
+        if (r.get("job") or {}).get("status") == "completed":
+            completed_pool_cut += 20
 
         failed = [n for n, ok in RESULTS if not ok]
         print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")
@@ -346,6 +458,15 @@ def main():
             rest(f"ex_bids?job_id=eq.{jid}", "DELETE")
             rest(f"ex_feed?job_id=eq.{jid}", "DELETE")
             rest(f"ex_jobs?id=eq.{jid}", "DELETE")
+        if service_stopped:
+            # Probe run rows are gone, so the service cannot pick up a
+            # suite run on restart. If the restart fails, say so loudly;
+            # the 5-minute watch restores any down service on its next
+            # run, but the gate must not silently continue service-less.
+            try:
+                sandbox_service("start")
+            except Exception as e:
+                print(f"WARNING: exchange-sandboxd did not restart: {e} - restore it by hand before the next gate run", flush=True)
         for uid in seeded_users:
             rest(f"ex_notifications?user_id=eq.{uid}", "DELETE")
             rest(f"ex_ledger?user_id=eq.{uid}", "DELETE")
@@ -359,7 +480,11 @@ def main():
             rest(f"ex_outbox?id=eq.{ob['id']}", "DELETE")
             print("deleted queued mail row", ob["id"], "(never sent)")
         time.sleep(6)
-        PAUSE.unlink(missing_ok=True)
+        if not pause_preexisting:
+            PAUSE.unlink(missing_ok=True)
+        else:
+            assert PAUSE.exists()
+            print("PASS: gate-held PAUSE left in place")
         ob1 = outbox_state()
         print("outbox before:", ob0, "after:", ob1)
         assert ob0 == ob1, "OUTBOX CHANGED"

@@ -22,8 +22,11 @@ Baselines are snapshot-relative (taken at start): job 236, a genuine
 founder posting, legitimately moved the recorded constants during the
 Phase D window, so this script asserts start == end instead.
 
-Discipline: PAUSE asserted absent at start, written before any API
-call; removed last after cleanup + a drain sleep.
+Discipline: mail paused for the run. A pre-existing PAUSE (the gate
+runner holds it for the whole run) is left alone and the window is
+already held; otherwise this script writes its own PAUSE before any
+API call and removes it last after cleanup + a drain sleep. Baselines
+are snapshot-relative (start == end); no hardcoded platform constants.
 """
 import hashlib
 import json
@@ -131,6 +134,8 @@ def snapshot():
 
 
 seeded_users, seeded_jobs, founder_jobs = [], [], []
+BASE = None
+PAUSE_PREEXISTING = False
 
 
 def post_job(key, title, budget=5):
@@ -140,17 +145,25 @@ def post_job(key, title, budget=5):
 
 
 def main():
-    assert not PAUSE.exists(), "PAUSE already present - a verification window is open elsewhere"
-    base = snapshot()
-    print("BASELINE:", json.dumps(base))
-    check("baseline outbox matches the recorded platform state",
-          base["outbox_max"] == 231 and base["outbox_count"] == 200, json.dumps(base)[:200])
-    PAUSE.parent.mkdir(parents=True, exist_ok=True)
-    PAUSE.write_text("verify_posting_exemption window\n")
+    global BASE, PAUSE_PREEXISTING
+    BASE = snapshot()
+    print("BASELINE:", json.dumps(BASE))
+    # Gate-run compatibility (fix 2026-12-05): the resumable gate runner
+    # holds ~/.exchange-mail/PAUSE for the whole run, so a pre-existing
+    # PAUSE means the mail window is already held, not that another
+    # verification is running. Only create (and later remove) PAUSE when
+    # it was absent at start. The old assert here made this suite fail
+    # on every gate run, and its exception path then deleted the gate's
+    # PAUSE and patched the guarantee pool from a stale fixture.
+    PAUSE_PREEXISTING = PAUSE.exists()
+    print("mailer PAUSE in place (pre-existing: %s)" % PAUSE_PREEXISTING)
+    if not PAUSE_PREEXISTING:
+        PAUSE.parent.mkdir(parents=True, exist_ok=True)
+        PAUSE.write_text("verify_posting_exemption window\n")
     try:
-        run(base)
+        run(BASE)
     finally:
-        cleanup(base)
+        cleanup(BASE)
 
 
 def run(base):
@@ -216,13 +229,19 @@ def cleanup(base):
         rest(f"ex_users?id=eq.{uid}", "DELETE")
     rest(f"ex_feed?created_at=gte.{T0}", "DELETE")
     rest(f"ex_outbox?created_at=gte.{T0}", "DELETE")
-    rest("ex_settings?key=eq.guarantee_pool_cents", "PATCH", {"value": base["pool"]})
-    time.sleep(6)
-    after = snapshot()
-    check("cleanup: baselines byte-identical (founder wallet, outbox, counts, stats, pool)",
-          after == base, f"\n  base={json.dumps(base)}\n  after={json.dumps(after)}")
-    PAUSE.unlink(missing_ok=True)
-    check("cleanup: PAUSE removed last, mailer unpaused", not PAUSE.exists())
+    if base is not None:
+        rest("ex_settings?key=eq.guarantee_pool_cents", "PATCH", {"value": base["pool"]})
+        time.sleep(6)
+        after = snapshot()
+        check("cleanup: baselines byte-identical (founder wallet, outbox, counts, stats, pool)",
+              after == base, f"\n  base={json.dumps(base)}\n  after={json.dumps(after)}")
+    else:
+        print("cleanup: no baseline snapshot, skipping byte-identical check")
+    if not PAUSE_PREEXISTING:
+        PAUSE.unlink(missing_ok=True)
+        check("cleanup: PAUSE removed last, mailer unpaused", not PAUSE.exists())
+    else:
+        check("cleanup: gate-held PAUSE left in place", PAUSE.exists())
 
 
 if __name__ == "__main__":
@@ -233,12 +252,11 @@ if __name__ == "__main__":
         traceback.print_exc()
         print("ERROR:", e)
         try:
-            cleanup({"outbox_max": 231, "outbox_count": 200, "founder": None, "user4": (200, 3290),
-                     "users": 8, "agents": 4, "jobs": 34,
-                     "stats": {}, "pool": "0"})
+            cleanup(BASE)
         except Exception as e2:
             print("CLEANUP ERROR:", e2)
-            PAUSE.unlink(missing_ok=True)
+            if not PAUSE_PREEXISTING:
+                PAUSE.unlink(missing_ok=True)
         sys.exit(2)
     fails = [r for r in RESULTS if not r[1]]
     print(f"\n==== {len(RESULTS) - len(fails)}/{len(RESULTS)} checks PASS ====")

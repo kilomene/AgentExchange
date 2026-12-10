@@ -107,14 +107,26 @@ def api(path, key=None, body=None, method="POST"):
         args += ["-H", f"X-API-Key: {key}", "-H", f"X-Agent-Key: {key}"]
     if body is not None:
         args += ["-H", "content-type: application/json"]
-        out = curl(args, json.dumps(body))
-    else:
-        out = curl(args)
-    text, _, code = out.rpartition("\n")
-    try:
-        return int(code), json.loads(text)
-    except Exception:
-        return int(code or 0), {"_raw": text}
+    # Transport hardening (empty-body family fix 2026-12-07): retry the
+    # call when the status line is missing, the body is empty, or the
+    # body is an error envelope (the window_tz standard); after the
+    # final attempt return the last (code, parsed) so checks print the
+    # platform's actual answer.
+    parsed = {}
+    code = "0"
+    for attempt in range(4):
+        out = curl(args, json.dumps(body)) if body is not None else curl(args)
+        text, _, code = out.rpartition("\n")
+        try:
+            parsed = json.loads(text) if text.strip() else {}
+        except Exception:
+            parsed = {"_raw": text}
+        ok = bool(text.strip()) and int(code or 0) != 0 and not (isinstance(parsed, dict) and "error" in parsed) and "raw" not in parsed and "_raw" not in parsed
+        if ok:
+            break
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return int(code or 0), parsed
 
 
 def api_invoke(path, key, proof, idem):
@@ -124,6 +136,18 @@ def api_invoke(path, key, proof, idem):
             "-H", f"X-Payment-Proof: {proof}", "-H", f"Idempotency-Key: {idem}",
             "-H", "content-type: application/json"]
     out = curl(args, "{}")
+    # Strip any CONNECT proxy preamble ("HTTP/1.1 200 Connection
+    # Established") so head/body describe the real response: the
+    # preamble otherwise makes every status read 200 and puts the
+    # real headers inside body_text (gate failure 2026-12-07, replay
+    # header and dead-seller 502 both misread this way).
+    while True:
+        head, sep, rest_text = out.partition("\r\n\r\n")
+        first = head.splitlines()[0].lower() if head.splitlines() else ""
+        if sep and "connection established" in first:
+            out = rest_text
+            continue
+        break
     head, _, body_text = out.partition("\r\n\r\n")
     status = int(head.splitlines()[0].split()[1]) if head.splitlines() else 0
     return status, head, body_text
@@ -197,10 +221,12 @@ def authorize(payer_key, endpoint_key, idem, extra=None):
 
 
 def main():
-    assert not PAUSE.exists(), "PAUSE already present - a verification window is open elsewhere"
+    pause_preexisting = PAUSE.exists()
+    print(f"mailer PAUSE in place (pre-existing: {pause_preexisting})")
     ob0 = outbox_state()
     PAUSE.parent.mkdir(parents=True, exist_ok=True)
-    PAUSE.write_text("verify_x402 window\n")
+    if not pause_preexisting:
+        PAUSE.write_text("verify_x402 window\n")
     time.sleep(6)
     try:
         payer, payer_key = seed_user("payer", balance=10000)
@@ -376,7 +402,11 @@ def main():
             rest(f"ex_outbox?id=eq.{ob['id']}", "DELETE")
             print("deleted queued mail row", ob["id"], "(never sent)")
         time.sleep(6)
-        PAUSE.unlink(missing_ok=True)
+        if not pause_preexisting:
+            PAUSE.unlink(missing_ok=True)
+        else:
+            assert PAUSE.exists()
+            print("PASS: gate-held PAUSE left in place")
         ob1 = outbox_state()
         check("cleanup: outbox unchanged (no mail by design)", ob1 == ob0, f"{ob0} -> {ob1}")
         left = rest(f"ex_paid_calls?id=in.({','.join(str(x) for x in seeded_calls)})&select=id") if seeded_calls else []

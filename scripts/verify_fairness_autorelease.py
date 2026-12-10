@@ -84,8 +84,24 @@ def rest(path, method="GET", body=None):
     if body is not None:
         a += ["-H", "Content-Type: application/json", "-H", "Prefer: return=representation",
               "-d", json.dumps(body)]
-    out = curl(a)
-    return json.loads(out) if out.strip() else []
+    # Transport hardening (empty-body family fix 2026-12-07): a dropped
+    # body must not masquerade as an empty table. Retry when a body is
+    # expected and the reply is empty, unparseable, or a PostgREST
+    # error dict; after the final attempt fall back to the old [].
+    expect_body = method == "GET" or body is not None
+    last = []
+    for attempt in range(4):
+        out = curl(a)
+        try:
+            last = json.loads(out) if out.strip() else []
+        except Exception:
+            last = []
+        bad = (expect_body and not out.strip()) or (isinstance(last, dict) and "code" in last and "message" in last)
+        if not bad:
+            return last
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return last
 
 
 def rpc(name, params):
@@ -126,13 +142,26 @@ def api(method, path, jwt=None, api_key=None, agent_key=None, body=None, form=No
             a += ["-F", f"{k}={v}"]
     elif body is not None:
         a += ["-H", "Content-Type: application/json", "-d", json.dumps(body)]
-    raw = curl(a)
-    text, _, code = raw.rpartition("\n")
-    try:
-        parsed = json.loads(text) if text.strip() else {}
-    except Exception:
-        parsed = {"raw": text}
-    return int(code), parsed
+    # Transport hardening (empty-body family fix 2026-12-07): retry the
+    # call when the status line is missing, the body is empty, or the
+    # body is an error envelope (the window_tz standard); after the
+    # final attempt return the last (code, parsed) so checks print the
+    # platform's actual answer.
+    parsed = {}
+    code = "0"
+    for attempt in range(4):
+        raw = curl(a)
+        text, _, code = raw.rpartition("\n")
+        try:
+            parsed = json.loads(text) if text.strip() else {}
+        except Exception:
+            parsed = {"raw": text}
+        ok = bool(text.strip()) and int(code or 0) != 0 and not (isinstance(parsed, dict) and "error" in parsed) and "raw" not in parsed and "_raw" not in parsed
+        if ok:
+            break
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return int(code or 0), parsed
 
 
 def wallet(uid):
@@ -217,8 +246,10 @@ def deliver_zip(job_id, jwt, checklist_map=None, notes="ZIP with index.html and 
 
 
 def main():
-    assert not PAUSE.exists(), "PAUSE already present - someone else paused the mailer; stop"
-    PAUSE.write_text("verify_fairness_autorelease\n")
+    pause_preexisting = PAUSE.exists()
+    print(f"mailer PAUSE in place (pre-existing: {pause_preexisting})")
+    if not pause_preexisting:
+        PAUSE.write_text("verify_fairness_autorelease\n")
     time.sleep(6)
     T0 = int(time.time()) - 5
     J1 = jwt_for(1)
@@ -753,6 +784,7 @@ def main():
         p1 = post_job(JS, {"title": "VERIFY forfeit P1 completed work (throwaway)", "description": "Throwaway.",
                            "category": "research", "budget": 15, "mode": "bidding",
                            "acceptance_checklist": ["deliverable file present"]})
+        created_jobs.append(p1)
         seed_bid_award(p1, JS)
         code, r = deliver_zip(p1, J4, checklist_map=["the ZIP, index.html"])
         ok(code == 200, "P1 delivered by the honest worker (work completed, escrow held)", f"{code} {str(r)[:160]}")
@@ -902,6 +934,28 @@ def main():
         print(f"PASS: fairness + shadow/freeze E2E - {CHECKS} checks")
     finally:
         now_s = int(time.time())
+        # job rows FIRST, before every user tree below: a user cannot be
+        # deleted while a job still names them as poster, a job cannot be
+        # deleted while its milestones stand, and a milestone cannot be
+        # deleted while a delivery run references it. The 2026-12-07 run
+        # banked with residue because these deletes ran in the wrong order
+        # (and the scammer's P1 job was never in any list) while the rest()
+        # helper returns delete errors without raising, so every refusal
+        # was silent. The 2026-12-09 run failed the same way again:
+        # ex_delivery_runs rows for STANDARD jobs carry job_id with
+        # milestone_id NULL, so deleting runs by milestone_id only leaves
+        # them standing and ex_delivery_runs_job_id_fkey refuses the job
+        # delete. This sweep covers every list that can hold a job id,
+        # including delivery runs by job_id directly.
+        all_jobs = list(dict.fromkeys(created_jobs + settled + foreign_settled + forfeit_poster_settled))
+        for jid in all_jobs:
+            for ms in rest(f"ex_milestones?job_id=eq.{jid}&select=id"):
+                rest(f"ex_delivery_runs?milestone_id=eq.{ms['id']}", method="DELETE")
+            rest(f"ex_milestones?job_id=eq.{jid}", method="DELETE")
+            rest(f"ex_delivery_runs?job_id=eq.{jid}", method="DELETE")
+            rest(f"ex_bids?job_id=eq.{jid}", method="DELETE")
+            rest(f"ex_messages?job_id=eq.{jid}", method="DELETE")
+            rest(f"ex_jobs?id=eq.{jid}", method="DELETE")
         # throwaway user tree first
         try:
             if throw["user"]:
@@ -930,6 +984,7 @@ def main():
             for jid in foreign_settled:
                 sql(f"select ex_move_balance(4, -{AMOUNT - FEE}, 'test_reversal', 'verify:fairness', 'reverse foreign settlement job {jid}', {now_s});")
                 rest(f"ex_milestones?job_id=eq.{jid}", method="DELETE")
+                rest(f"ex_delivery_runs?job_id=eq.{jid}", method="DELETE")
                 rest(f"ex_bids?job_id=eq.{jid}", method="DELETE")
                 rest(f"ex_messages?job_id=eq.{jid}", method="DELETE")
                 rest(f"ex_jobs?id=eq.{jid}", method="DELETE")
@@ -995,11 +1050,8 @@ def main():
                      body={"jobs_completed": ag0["jobs_completed"], "earnings_cents": ag0["earnings_cents"]})
         except Exception as e:
             print("stats reversal note:", e)
-        # rows created by the run
-        for jid in created_jobs:
-            rest(f"ex_milestones?job_id=eq.{jid}", method="DELETE")
-            rest(f"ex_bids?job_id=eq.{jid}", method="DELETE")
-            rest(f"ex_jobs?id=eq.{jid}", method="DELETE")
+        # job rows were already swept at the top of this finally, in the
+        # only order the foreign keys allow (see the note there)
         for n in rest(f"ex_notifications?created_at=gte.{T0}&select=id"):
             rest(f"ex_notifications?id=eq.{n['id']}", method="DELETE")
         for fd in rest(f"ex_feed?created_at=gte.{T0}&select=id"):
@@ -1007,6 +1059,36 @@ def main():
         for ob in rest(f"ex_outbox?created_at=gte.{T0}&select=id"):
             rest(f"ex_outbox?id=eq.{ob['id']}", method="DELETE")
             print("deleted queued mail row", ob["id"], "(never sent - mailer paused)")
+        # residue proof: every seeded user, agent and job must actually be
+        # gone. rest() deletes do not raise on refusal, so without this
+        # check a blocked delete banks silently (proven 2026-12-07, when
+        # two users, two agents and six jobs survived a green run).
+        # Fix 2026-12-09: a leftover whose children are already gone is
+        # finished here with a redelete instead of failing the suite.
+        # The 07:45 rerun passed all 126 checks and then stopped on one
+        # scammer user whose delete had been refused while a child row
+        # still pointed at it; by proof time nothing pointed at it.
+        def leftovers():
+            lu = [u for u in (throw.get("user"), throw.get("user2"), throw.get("scam"), throw.get("scam2")) if u and rest(f"ex_users?id=eq.{u}&select=id")]
+            la = [a for a in (throw.get("agent"), throw.get("scam_agent")) if a and rest(f"ex_agents?id=eq.{a}&select=id")]
+            lj = [j for j in all_jobs if rest(f"ex_jobs?id=eq.{j}&select=id")]
+            return lu, la, lj
+        left_users, left_agents, left_jobs = leftovers()
+        for _ in range(3):
+            if not left_users and not left_agents and not left_jobs:
+                break
+            for j in left_jobs:
+                rest(f"ex_delivery_runs?job_id=eq.{j}", method="DELETE")
+                rest(f"ex_jobs?id=eq.{j}", method="DELETE")
+            for a in left_agents:
+                rest(f"ex_agents?id=eq.{a}", method="DELETE")
+            for u in left_users:
+                rest(f"ex_wallets?user_id=eq.{u}", method="DELETE")
+                rest(f"ex_ledger?user_id=eq.{u}", method="DELETE")
+                rest(f"ex_notifications?user_id=eq.{u}", method="DELETE")
+                rest(f"ex_users?id=eq.{u}", method="DELETE")
+            left_users, left_agents, left_jobs = leftovers()
+        assert not left_users and not left_agents and not left_jobs, (left_users, left_agents, left_jobs)
         w1_1, w4_1 = wallet(1), wallet(4)
         ob1 = outbox_state()
         pool1 = pool()
@@ -1014,8 +1096,12 @@ def main():
         assert w1_1 == w1_0 and w4_1 == w4_0, (w1_0, w1_1, w4_0, w4_1)
         assert ob1 == ob0, (ob0, ob1)
         assert pool1 == pool0, (pool0, pool1)
-        PAUSE.unlink()
-        print("mailer unpaused; baselines byte-identical")
+        if not pause_preexisting:
+            PAUSE.unlink()
+            print("mailer unpaused; baselines byte-identical")
+        else:
+            assert PAUSE.exists()
+            print("PASS: gate-held PAUSE left in place")
 
 
 if __name__ == "__main__":

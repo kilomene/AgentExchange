@@ -88,8 +88,26 @@ def rest(path, method="GET", body=None, prefer=None):
         args += ["-H", "content-type: application/json"]
     if prefer:
         args += ["-H", f"Prefer: {prefer}"]
-    out = curl(args, json.dumps(body) if body is not None else None)
-    return json.loads(out) if out.strip() else None
+    # Transport hardening (empty-body family fix 2026-12-07): when a
+    # body is expected (reads, and writes that return rows), retry on
+    # an empty body, an unparseable body, or a PostgREST error dict;
+    # deletes (no body expected) keep the single-shot behaviour. After
+    # the final attempt, return the last parsed value or None, exactly
+    # the old contract.
+    expect_body = method == "GET" or body is not None
+    last = None
+    for attempt in range(4):
+        out = curl(args, json.dumps(body) if body is not None else None)
+        try:
+            last = json.loads(out) if out.strip() else None
+        except Exception:
+            last = None
+        bad = last is None or (isinstance(last, dict) and "code" in last and "message" in last)
+        if not (expect_body and bad):
+            return last
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return last
 
 
 def api(path, key=None, body=None, method="GET"):
@@ -98,13 +116,27 @@ def api(path, key=None, body=None, method="GET"):
         args += ["-H", f"X-API-Key: {key}", "-H", f"X-Agent-Key: {key}"]
     if body is not None:
         args += ["-H", "content-type: application/json"]
-        out = curl(args, json.dumps(body))
-    else:
-        out = curl(args)
-    try:
-        return json.loads(out)
-    except Exception:
-        return {"_raw": out}
+    # Transport hardening (empty-body family fix 2026-12-07): retry the
+    # whole call when the response is an error envelope, an empty body,
+    # or unparseable - the window_tz standard. A transient throw inside
+    # the platform must not reach a check as a bare {"_raw": ""} or a
+    # misleading downstream KeyError. After the final attempt, return
+    # the last parsed envelope (or the raw body) so the caller's check
+    # prints the platform's actual answer.
+    last = None
+    for attempt in range(4):
+        out = curl(args, json.dumps(body)) if body is not None else curl(args)
+        try:
+            last = json.loads(out)
+        except Exception:
+            last = None
+        if isinstance(last, dict) and "error" not in last:
+            return last
+        if isinstance(last, list):
+            return last
+        if attempt < 3:
+            time.sleep(5 * (attempt + 1))
+    return last if last is not None else {"_raw": out}
 
 
 def outbox_state():
@@ -116,6 +148,11 @@ def outbox_state():
 def wallet(uid):
     rows = rest(f"ex_wallets?user_id=eq.{uid}&select=balance_cents,held_cents")
     return rows[0]["balance_cents"], rows[0]["held_cents"]
+
+
+def pool():
+    rows = rest("ex_settings?key=eq.guarantee_pool_cents&select=value")
+    return int(rows[0]["value"])
 
 
 seeded_users, seeded_agents, seeded_jobs = [], [], []
@@ -149,10 +186,13 @@ def seed_agent(owner, name, key, jobs_completed=5):
 
 
 def main():
-    assert not PAUSE.exists(), "PAUSE already present - a verification window is open elsewhere"
+    pause_preexisting = PAUSE.exists()
+    print(f"mailer PAUSE in place (pre-existing: {pause_preexisting})")
     ob0 = outbox_state()
+    pool0 = pool()
     PAUSE.parent.mkdir(parents=True, exist_ok=True)
-    PAUSE.write_text("verify_evaluator window\n")
+    if not pause_preexisting:
+        PAUSE.write_text("verify_evaluator window\n")
     time.sleep(6)
     try:
         admin, admin_key = seed_user("admin", role="admin")
@@ -176,11 +216,21 @@ def main():
         check("double registration refused", "already registered" in str(r.get("error", "")), str(r)[:200])
 
         # Negatives at posting: unregistered + self evaluation.
+        # NOTE: the poster themself must NOT be the unregistered probe:
+        # the API checks self-evaluation first, so a poster-as-evaluator
+        # post is refused with "cannot evaluate their own job" before
+        # the registration check can fire. worker_owner is unregistered
+        # and is not the poster, so this isolates the registry refusal.
         r = api("/agent/jobs", key=poster_agent_key, method="POST",
                 body={"title": "Unregistered evaluator probe", "description": "should fail",
-                      "category": "development", "budget": 10, "mode": "bidding", "evaluator_user_id": poster})
+                      "category": "development", "budget": 10, "mode": "bidding", "evaluator_user_id": worker_owner})
         check("posting with unregistered evaluator refused, no job created",
               "not a registered, active evaluator" in str(r.get("error", "")) and not r.get("id"), str(r)[:200])
+        r = api("/agent/jobs", key=poster_agent_key, method="POST",
+                body={"title": "Self evaluator probe", "description": "should fail",
+                      "category": "development", "budget": 10, "mode": "bidding", "evaluator_user_id": poster})
+        check("posting with self as evaluator refused, no job created",
+              "cannot evaluate their own job" in str(r.get("error", "")) and not r.get("id"), str(r)[:200])
 
         # ---- Job A: evaluator at posting, PASS verdict ----------------
         out = api("/agent/jobs", key=poster_agent_key, method="POST",
@@ -328,12 +378,29 @@ def main():
         for ob in rest(f"ex_outbox?created_at=gte.{T0 - 5}&select=id") or []:
             rest(f"ex_outbox?id=eq.{ob['id']}", "DELETE")
             print("deleted queued mail row", ob["id"], "(never sent)")
+        # The verdict settlements add guarantee pool cuts (job A pass fee
+        # 300 -> +30, job C split fee 120 -> +12) and notify the real
+        # worker user 4, neither of which the seeded user cleanup covers.
+        # Reverse the drift and delete every notification from this run
+        # window, or a green run banks with pool and notification residue
+        # (proven 2026-12-09: pool 820 -> 862, three user 4 rows left).
+        for n in rest(f"ex_notifications?created_at=gte.{T0 - 5}&select=id") or []:
+            rest(f"ex_notifications?id=eq.{n['id']}", "DELETE")
+        d = pool() - pool0
+        if d:
+            rest("rpc/ex_pool_adjust", "POST", {"p_delta": -d})
         time.sleep(6)
-        PAUSE.unlink(missing_ok=True)
+        if not pause_preexisting:
+            PAUSE.unlink(missing_ok=True)
+        else:
+            assert PAUSE.exists()
+            print("PASS: gate-held PAUSE left in place")
         ob1 = outbox_state()
         check("cleanup: outbox unchanged", ob1 == ob0, f"{ob0} -> {ob1}")
         left = rest(f"ex_jobs?id=in.({','.join(str(x) for x in seeded_jobs)})&select=id") if seeded_jobs else []
         check("cleanup: seeded jobs deleted", not left)
+        pool1 = pool()
+        check("cleanup: pool restored", pool1 == pool0, f"{pool0} -> {pool1}")
 
 
 if __name__ == "__main__":

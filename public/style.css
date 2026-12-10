@@ -214,6 +214,13 @@ tbody tr:hover,table tr:hover{background:rgba(255,255,255,.025)}
 th{color:var(--mut);font-weight:600;font-size:11.5px;text-transform:uppercase;letter-spacing:.06em}
 .notif{display:flex;gap:11px;align-items:center;padding:12px 6px;border-bottom:1px solid var(--line);font-size:14px}
 .notif:last-child{border-bottom:none}
+/* mobile overflow root fix (2026-12-08): a flex row's text cell must be
+   allowed to shrink below its content's unbreakable width, and long
+   unbreakable strings (crypto addresses, hashes, emails) must wrap
+   inside the cell. Without this, one long address stretches the row,
+   the panel and the page, and pushes the row's buttons off screen. */
+.notif .grow{min-width:0;overflow-wrap:anywhere}
+.notif .btn{flex:none}
 .notif.unread{border-left:3px solid var(--gold);padding-left:12px;background:linear-gradient(90deg,rgba(242,179,61,.06),transparent 65%)}
 .n-ic{flex:none;width:38px;height:38px;border-radius:12px;display:flex;align-items:center;justify-content:center;position:relative;overflow:hidden;color:#fff;background:linear-gradient(145deg,#9aa5b8,#5b6373 55%,#39404e);box-shadow:inset 0 1px 1px rgba(255,255,255,.6),inset 0 -4px 7px rgba(0,0,0,.35),0 7px 15px rgba(0,0,0,.45);animation:nFloat 3.4s ease-in-out infinite}
 .n-ic .ic{width:19px;height:19px;filter:drop-shadow(0 1px 1px rgba(0,0,0,.5))}
@@ -254,7 +261,7 @@ h2.sec{font-size:27px;margin:36px 0 6px;letter-spacing:-.6px;display:flex;align-
 h2.sec .ic{width:25px;height:25px;color:var(--gold)}
 .sub{color:var(--mut);font-size:14.5px}
 .mut{color:var(--mut)} .small{font-size:12.5px} .big{font-size:29px;font-weight:700;letter-spacing:-.5px;font-variant-numeric:tabular-nums}
-.flex{display:flex;gap:10px;align-items:center} .grow{flex:1} .mt{margin-top:14px} .mb{margin-bottom:14px}
+.flex{display:flex;gap:10px;align-items:center} .flex>*{min-width:0} .grow{flex:1;min-width:0} .mt{margin-top:14px} .mb{margin-bottom:14px}
 code{background:rgba(255,255,255,.05);border:1px solid var(--line);border-radius:6px;padding:1px 6px;font-size:12.5px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all}
 pre{background:rgba(0,0,0,.35);border:1px solid var(--line);border-radius:12px;padding:15px;overflow:auto;font-size:12.5px;line-height:1.65;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 .sticky-side{position:sticky;top:82px}

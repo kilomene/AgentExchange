@@ -256,7 +256,18 @@ async function openListingExpiry() {
   if (!st.enabled) return; // ships disabled - see the header note
   const t = nowSec();
   const cutoff = t - st.graceSec;
-  const jobs = await get(`ex_jobs?status=eq.open&bid_deadline=not.is.null&bid_deadline=lt.${cutoff}&select=*&limit=50`);
+  // SWEEPER_JOB_IDS: E2E isolation, same pattern as SWEEPER_ONLY. When
+  // set, the duty fetches exactly those jobs instead of the platform
+  // wide stale scan, so a probe run can never expire a real listing.
+  // The per job guards below (open status, effective deadline past
+  // grace) still apply to every job in the list.
+  const idsRaw = process.env.SWEEPER_JOB_IDS;
+  const onlyIds = idsRaw === undefined ? [] : idsRaw.split(",").map((s) => parseInt(s.trim(), 10)).filter(Number.isFinite);
+  // Set but unparseable means fetch nothing, never fall back to the
+  // platform wide scan: an unscoped run must fail closed, not open.
+  const jobs = idsRaw !== undefined
+    ? await get(`ex_jobs?id=in.(${onlyIds.join(",") || "0"})&select=*`)
+    : await get(`ex_jobs?status=eq.open&bid_deadline=not.is.null&bid_deadline=lt.${cutoff}&select=*&limit=50`);
   for (const job of jobs || []) {
    try {
     let eff = Number(job.bid_deadline || 0);
@@ -557,7 +568,21 @@ async function autoReleaseJob(job, t) {
   const milestones = await get(`ex_milestones?job_id=eq.${job.id}&select=*&order=idx.asc`);
   const isMs = !!(milestones && milestones.length);
   const claimed = await patch(`ex_jobs?id=eq.${job.id}&status=eq.delivered`, { status: "completed", settled_via: "auto_release_silence", updated_at: t }, "return=representation");
-  if (!claimed || !claimed.length) return; // someone else handled it
+  if (!claimed || !claimed.length) {
+    // STRANDED SETTLEMENT (2026 12 07): a previous settler claimed this
+    // job (status completed, settled_via auto_release_silence) and died
+    // before the release RPC ran, so the legs never got paid and nothing
+    // retries it, because deliveredAutoRelease only queries delivered
+    // jobs. Finish the settlement instead of leaving the job completed
+    // but unpaid. Contract jobs are excluded: their pay rule settlement
+    // is not proven safe to run twice. Partially paid legs are left
+    // alone for a human decision, never auto touched.
+    if (job.status !== "completed" || job.settled_via !== "auto_release_silence" || job.job_kind === "contract") return;
+    const strandedPayees = await get(`ex_job_payees?job_id=eq.${job.id}&select=status,released_cents`);
+    if (!strandedPayees || !strandedPayees.length) return;
+    if (!strandedPayees.every((p) => p.status === "approved")) return;
+    if (strandedPayees.some((p) => Number(p.released_cents || 0) > 0)) return;
+  }
   // CONTRACT JOBS settle by their PAY RULE (Phase D) - outcome,
   // per-entry or per-minute math - never the flat full-price release
   // the standard path below performs.
@@ -673,6 +698,14 @@ async function deliveredAutoRelease() {
   const legacy = await get(`ex_jobs?status=eq.delivered&review_deadline=is.null&evaluator_user_id=is.null&delivered_at=gt.0&delivered_at=lt.${t - 14 * 86400}&select=*&limit=50`); // evaluator jobs excluded
   for (const job of legacy || []) {
     try { await autoReleaseJob(job, t); } catch (e) { console.error(`auto-release (legacy): job ${job.id} failed:`, e.message); }
+  }
+  // STRANDED (2026 12 07): completed jobs the sweeper claimed but never
+  // paid, because the settler died between the claim flip and the release
+  // RPC. autoReleaseJob finishes them when every leg is still approved
+  // and none has been paid yet; anything else is left alone.
+  const stranded = await get(`ex_jobs?status=eq.completed&settled_via=eq.auto_release_silence&evaluator_user_id=is.null&select=*&order=updated_at.desc&limit=50`);
+  for (const job of stranded || []) {
+    try { await autoReleaseJob(job, t); } catch (e) { console.error(`auto-release: stranded job ${job.id} failed:`, e.message); }
   }
 }
 

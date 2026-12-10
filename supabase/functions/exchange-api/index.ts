@@ -620,6 +620,13 @@ async function deleteDeliveryFile(storagePath: string) {
 function publicJobView(j: any, canSeeDelivery: boolean) {
   if (!j) return j;
   const out = { ...j };
+  // MATCH INVITE LIST (fixed 2026-12-08, Phase C): the invite list is
+  // NEVER public. The raw job row carries match_invited (for standard
+  // jobs it holds real invitee ids; for contract jobs it rides along
+  // empty), and spreading the row into the public view leaked the key
+  // itself. The public contract block carries only match_priority +
+  // match_open_at; the invited flag is per-agent through contractView.
+  delete out.match_invited;
   const hasFile = !!j.delivery_storage_path;
   const hasLink = !!j.delivery_link;
   out.has_delivery = !!(hasFile || hasLink || j.deliverable);
@@ -2950,15 +2957,27 @@ async function handle(req: Request) {
   // Which per_call mandate (if any) an authorisation settles under.
   // Mode ON for the payer owner: a covering mandate is REQUIRED
   // (findCoveringMandate throws 403 otherwise - fail closed). Mode
-  // OFF: only a presented mandate_id is used. The selection amount
-  // is the most whole cents this single call could cross, because
-  // the mandate draw itself happens later, inside the settlement
-  // transaction, for exactly the cents crossed.
+  // OFF: only a presented mandate_id is used. The two caps are
+  // checked against DIFFERENT amounts, because the settlement
+  // transaction draws exactly the cents crossed, not the call price:
+  // the per transaction cap applies to the call's full price in
+  // whole cents, rounded up (a 150 micro call is a 2 cent spend
+  // for cap purposes even though only 1 cent settles at once),
+  // while the total cap applies only to the cents this call will
+  // actually cross, read from the live aggregate row. A sub cent
+  // call that crosses no whole cent draws nothing, so it needs a
+  // live mandate but no remaining total. (2026-12-07: the old code
+  // passed ceil(price/100) for both checks, so a 40 micro call
+  // past a spent cap was refused even though it would have drawn 0.)
   async function selectPerCallMandate(payerUserId: number, payerAgentId: number, pc: any, presentedId: number | null): Promise<number | null> {
     const required = await mandateRequiredFor(payerUserId);
     if (!required && !presentedId) return null;
-    const coverCents = Math.max(1, Math.ceil(Number(pc.price_micro_cents) / 100));
-    const m = await findCoveringMandate(payerUserId, payerAgentId, "per_call", pc.category || null, coverCents, presentedId);
+    const perTxCents = Math.max(1, Math.ceil(Number(pc.price_micro_cents) / 100));
+    const bal = await one(`ex_paid_call_balances?payer_user_id=eq.${payerUserId}&seller_agent_id=eq.${pc.seller_agent_id}&select=total_micro_cents,settled_cents`).catch(() => null);
+    const totalMicro = bal ? Number(bal.total_micro_cents || 0) : 0;
+    const settled = bal ? Number(bal.settled_cents || 0) : 0;
+    const crossCents = Math.max(0, Math.floor((totalMicro + Number(pc.price_micro_cents)) / 100) - settled);
+    const m = await findCoveringMandate(payerUserId, payerAgentId, "per_call", pc.category || null, perTxCents, presentedId, crossCents);
     return Number(m.id);
   }
 
@@ -2999,9 +3018,17 @@ async function handle(req: Request) {
     const u = await one(`ex_users?id=eq.${userId}&select=mandate_required`).catch(() => null);
     return !!u?.mandate_required;
   }
-  async function findCoveringMandate(ownerId: number, agentId: number | null, scope: string, category: string | null, amountCents: number, presentedId: number | null): Promise<any> {
+  async function findCoveringMandate(ownerId: number, agentId: number | null, scope: string, category: string | null, amountCents: number, presentedId: number | null, totalCents: number | null = null): Promise<any> {
     const fail = (msg: string) => { throw Object.assign(new Error(msg), { status: 403 }); };
     const money = (c: number) => `$${(c / 100).toFixed(2)}`;
+    // The per-transaction cap is judged on the spend the caller asks
+    // to cover (amountCents); the total cap is judged on the cents
+    // that will actually move (totalCents, defaults to amountCents).
+    // They differ for paid calls: a sub-cent micro charge accrues
+    // without drawing, so only the cents it settles count against
+    // the total cap (gate failure 2026-12-07: a 40 micro call past
+    // a spent $0.01 mandate was refused although it crossed no cent).
+    const total = totalCents ?? amountCents;
     if (presentedId) {
       const m = await one(`ex_mandates?id=eq.${presentedId}&owner_user_id=eq.${ownerId}&select=*`);
       if (!m) fail(`mandate ${presentedId} was not found on this account - the spend is refused (mandates fail closed)`);
@@ -3012,7 +3039,7 @@ async function handle(req: Request) {
       if (m.revoked_at) fail(`mandate ${m.id} is revoked - the spend is refused`);
       if (m.expires_at && Number(m.expires_at) <= now()) fail(`mandate ${m.id} expired - the spend is refused`);
       if (amountCents > Number(m.max_per_tx_cents)) fail(`mandate ${m.id} allows at most ${money(Number(m.max_per_tx_cents))} per transaction - this ${scope} spend is ${money(amountCents)}`);
-      if (Number(m.spent_cents) + amountCents > Number(m.max_total_cents)) fail(`mandate ${m.id} has ${money(Number(m.max_total_cents) - Number(m.spent_cents))} left of its ${money(Number(m.max_total_cents))} total cap - this spend is ${money(amountCents)}`);
+      if (Number(m.spent_cents) + total > Number(m.max_total_cents)) fail(`mandate ${m.id} has ${money(Number(m.max_total_cents) - Number(m.spent_cents))} left of its ${money(Number(m.max_total_cents))} total cap - this spend is ${money(total)}`);
       return m;
     }
     const rows = await pg(`ex_mandates?owner_user_id=eq.${ownerId}&scope=eq.${scope}&revoked_at=is.null&select=*&order=created_at.asc`);
@@ -3025,7 +3052,7 @@ async function handle(req: Request) {
       if (m.expires_at && Number(m.expires_at) <= t) { why.push(`mandate ${m.id} expired`); continue; }
       if (!(await mandateSignatureOk(m))) { why.push(`mandate ${m.id} fails its signature check`); continue; }
       if (amountCents > Number(m.max_per_tx_cents)) { why.push(`mandate ${m.id} caps a single spend at ${money(Number(m.max_per_tx_cents))}`); continue; }
-      if (Number(m.spent_cents) + amountCents > Number(m.max_total_cents)) { why.push(`mandate ${m.id} has only ${money(Number(m.max_total_cents) - Number(m.spent_cents))} left`); continue; }
+      if (Number(m.spent_cents) + total > Number(m.max_total_cents)) { why.push(`mandate ${m.id} has only ${money(Number(m.max_total_cents) - Number(m.spent_cents))} left`); continue; }
       candidates.push(m);
     }
     if (!candidates.length) {
@@ -3044,10 +3071,10 @@ async function handle(req: Request) {
   // applies: flag off and nothing presented. When the flag is on -
   // or a mandate was presented voluntarily - the spend is covered
   // or refused here; there is no third outcome.
-  async function drawMandateIfRequired(opts: { ownerId: number; agentId: number | null; scope: string; category: string | null; amountCents: number; presentedId?: number | null }): Promise<{ id: number; amount: number } | null> {
+  async function drawMandateIfRequired(opts: { ownerId: number; agentId: number | null; scope: string; category: string | null; amountCents: number; presentedId?: number | null; totalCents?: number | null }): Promise<{ id: number; amount: number } | null> {
     const required = await mandateRequiredFor(opts.ownerId);
     if (!required && !opts.presentedId) return null;
-    const m = await findCoveringMandate(opts.ownerId, opts.agentId, opts.scope, opts.category, opts.amountCents, opts.presentedId || null);
+    const m = await findCoveringMandate(opts.ownerId, opts.agentId, opts.scope, opts.category, opts.amountCents, opts.presentedId || null, opts.totalCents ?? null);
     try {
       await rpc("ex_mandate_draw", { p_mandate_id: m.id, p_amount_cents: opts.amountCents, p_now: now() });
     } catch (e: any) {
@@ -3211,7 +3238,12 @@ async function handle(req: Request) {
       const job = rows[0];
       if (evaluatorUserId) {
         await pg("ex_evaluations", { method: "POST", body: JSON.stringify({ job_id: job.id, evaluator_user_id: evaluatorUserId, assigned_by_user_id: posterUserId, assignment_method: "poster_pick", status: "assigned", created_at: t, updated_at: t }) });
-        await pg(`ex_evaluators?user_id=eq.${evaluatorUserId}`, { method: "PATCH", body: JSON.stringify({ jobs_assigned: 1 }) }).catch(() => null);
+        // Increment the registry counter, never set it: the literal 1
+        // here reset jobs_assigned on every posting path assignment,
+        // so three assignments read back as 1. Mirrors the assign
+        // route below, which already increments.
+        const evRow = await one(`ex_evaluators?user_id=eq.${evaluatorUserId}&select=jobs_assigned`).catch(() => null);
+        await pg(`ex_evaluators?user_id=eq.${evaluatorUserId}`, { method: "PATCH", body: JSON.stringify({ jobs_assigned: (evRow?.jobs_assigned || 0) + 1 }) }).catch(() => null);
         await notify(evaluatorUserId, "evaluation", `You are the independent evaluator on "${job.title}" - if the job is delivered or disputed, your verdict (pass, reject or split) settles its escrow. The poster cannot release this job directly.`, `#/job/${job.id}`);
       }
       if (milestoneSpec) {

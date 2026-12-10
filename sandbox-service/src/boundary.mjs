@@ -19,9 +19,23 @@
 // process group is SIGKILLed and the result is timedOut, so a sleeper
 // or a fork bomb dies with its boundary.
 import { spawn, execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 
 export const RUNNER_VERSION = "sandbox-runner 1.0.0";
 const DEFAULT_IMAGE = "exchange-sandbox-runner:latest";
+
+// npm lives only in /opt/hatch-image/bin on this host, and the
+// systemd service runs under a minimal PATH that lacks it (the
+// 2026-12-06 gate run failed every npm test with exit 127,
+// "npm: not found", because the boundary inherited that PATH).
+// Guarantee the toolchain dirs are on the boundary PATH whatever
+// the parent process was started with; the host PATH stays first.
+const TOOLCHAIN_DIRS = ["/opt/hatch-image/bin", "/usr/local/bin", "/usr/bin", "/bin"];
+function boundaryPath() {
+  const parts = String(process.env.PATH || "").split(":").filter(Boolean);
+  for (const d of TOOLCHAIN_DIRS) if (!parts.includes(d) && existsSync(d)) parts.push(d);
+  return parts.join(":") || "/usr/local/bin:/usr/bin:/bin";
+}
 
 function has(bin) {
   try { execFileSync("which", [bin], { stdio: "pipe" }); return true; } catch { return false; }
@@ -75,9 +89,10 @@ export function boundaryArgv(boundary, workDir, command) {
       "--tmpfs", "/tmp",
       "--bind", workDir, "/tmp/work", "--chdir", "/tmp/work",
       "--clearenv",
-      // The root is bound identically inside, so the host PATH (which
-      // is where node/npm actually live on this host) stays valid.
-      "--setenv", "PATH", process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
+      // The root is bound identically inside, so the host PATH stays
+      // valid - plus the toolchain dirs, which the parent PATH may
+      // lack (see boundaryPath above).
+      "--setenv", "PATH", boundaryPath(),
       "--setenv", "HOME", "/tmp/work", "--setenv", "CI", "1",
       "--setenv", "npm_config_audit", "false", "--setenv", "npm_config_fund", "false",
       "--", "sh", "-c", command,
